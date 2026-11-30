@@ -9,13 +9,13 @@ import { catalogActor } from "./queries";
 import { catalogFailure } from "./management";
 
 export type VariantResult = { ok: true; productId: string; variantId: string } | Failure;
-type Outcome = { authorized: boolean; found: boolean; eligible: boolean; variantId: string | null; validAttributes?: boolean; duplicate?: boolean };
+type Outcome = { authorized: boolean; found: boolean; eligible: boolean; variantId: string | null; validAttributes?: boolean; duplicate?: boolean; hasSku?: boolean };
 export function createVariantMutations(deps: {
   authorize: typeof getPermissionSession;
   change: (query: SQL) => Promise<Outcome | undefined>;
 }) {
   // Full-state edit is validated against the same rules as creation, including cross-field prices.
-  return async function mutateVariant(input: unknown, variantId?: unknown, remove = false): Promise<VariantResult> {
+  return async function mutateVariant(input: unknown, variantId?: unknown, remove = false, initialSku = false): Promise<VariantResult> {
     try {
       const identity = await deps.authorize("inventory:write");
       if (!identity) return errors.FORBIDDEN;
@@ -35,13 +35,15 @@ export function createVariantMutations(deps: {
         and (select count(*) from removed_balances)>=0 returning v.*` : parsedId.data ?
         sql`update product_variants v set (sku, barcode, price, compare_at_price, cost, currency, status)=(${writeValues}), updated_at=clock_timestamp()
           from existing e where v.id=e.id and (select eligible and "validAttributes" and not duplicate from checks) returning v.*` :
-        sql`insert into product_variants(id, product_id, sku, barcode, price, compare_at_price, cost, currency, status)
-          select ${id}::uuid, t.id, ${writeValues} from target t where (select eligible and "validAttributes" and not duplicate from checks) returning *`;
+        sql`insert into product_variants(id, product_id, sku, barcode, price, compare_at_price, cost, currency, status, inventory_mode)
+          select ${id}::uuid, t.id, ${writeValues}, ${initialSku ? sql`'counted'` : sql`inventory_default_mode()`}
+          from target t where (select eligible and "validAttributes" and not duplicate and not "hasSku" from checks) returning *`;
       const result = await deps.change(sql`with actor as materialized (${catalogActor(identity, "inventory:write", true)}),
         target as materialized (select p.id, p.status from products p where p.id=${productId}::uuid and exists(select 1 from actor) for update),
         existing as materialized (select v.* from product_variants v join target t on v.product_id=t.id where v.id=${id}::uuid for update of v),
         selected_values as materialized (select av.id, av.attribute_id from attribute_values av where av.id in (select jsonb_array_elements_text(${ids})::uuid)),
         checks as materialized (select exists(select 1 from target where status<>'archived') and ${eligible} as eligible,
+          ${initialSku ? sql`exists(select 1 from product_variants v join target t on t.id=v.product_id)` : sql`false`} as "hasSku",
           (select count(*)=${valueIds.length} and count(distinct attribute_id)=${valueIds.length} from selected_values) as "validAttributes",
           ${valueIds.length > 0 ? sql`exists(select 1 from product_variants other join target t on t.id=other.product_id
             where other.id<>${id}::uuid and
@@ -70,10 +72,12 @@ export function createVariantMutations(deps: {
         select exists(select 1 from actor) as authorized,
           (exists(select 1 from target) and (${parsedId.data === undefined} or exists(select 1 from existing))) as found,
           (select eligible from checks) as eligible, (select "validAttributes" from checks) as "validAttributes", (select duplicate from checks) as duplicate,
+          (select "hasSku" from checks) as "hasSku",
           (select c.id from changed c join logged l on l.product_id=c.product_id) as "variantId"`);
       if (!result?.authorized) return errors.FORBIDDEN;
       if (!result.found) return errors.NOT_FOUND;
       if (!result.eligible) return { ...errors.VALIDATION, error: remove ? "This SKU has stock or inventory history. Deactivate it instead. Archived products must first be reactivated." : "Reactivate the archived product before changing a SKU." };
+      if (result.hasSku) return { ...errors.CONFLICT, error: "This product already has a SKU. Refresh the product details." };
       if (result.validAttributes === false) return { ...errors.VALIDATION, error: "Select existing values, with only one value per attribute." };
       if (result.duplicate) return { ...errors.CONFLICT, error: "A variant with this attribute combination already exists for this product." };
       return result.variantId ? { ok: true, productId, variantId: result.variantId } : errors.UNAVAILABLE;
@@ -89,5 +93,6 @@ const mutateVariant = createVariantMutations({
   },
 });
 export const createProductVariant = (input: unknown) => mutateVariant(input);
+export const createInitialProductSku = (input: unknown) => mutateVariant(input, undefined, false, true);
 export const updateProductVariant = (id: unknown, input: unknown) => mutateVariant(input, id);
 export const deleteProductVariant = (id: unknown, productId: unknown) => mutateVariant({ productId }, id, true);

@@ -33,9 +33,12 @@ test("product → SKU → stock receipt, validation, authorization and atomic au
       const result = await create({ ...input, ...patch }); assert.ok(!result.ok); assert.equal(result.code, "VALIDATION");
     }
     const missing = await create({ ...input, productId: crypto.randomUUID() }); assert.ok(!missing.ok); assert.equal(missing.code, "NOT_FOUND");
-    const created = await create(input); assert.ok(created.ok);
+    const created = await create(input, undefined, false, true); assert.ok(created.ok);
     const [stored] = await db.select().from(schema.productVariants).where(eq(schema.productVariants.id, created.variantId));
     assert.equal(stored?.price, 15000); assert.equal(stored?.cost, 8000);
+    assert.equal(stored?.inventoryMode, "counted");
+    const second = await create({ ...input, sku: "SECOND-SKU" }, undefined, false, true);
+    assert.ok(!second.ok); assert.equal(second.code, "CONFLICT");
     const [stock] = (await db.execute(stockQuery(identity, stockFilters.parse({ search: "NEW-PINK" })))).rows;
     assert.equal(stock?.onHand, 0);
     const duplicate = await create({ ...input, sku: "new-pink" }); assert.ok(!duplicate.ok); assert.equal(duplicate.code, "CONFLICT");

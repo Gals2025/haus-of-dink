@@ -148,6 +148,13 @@
       "when": 1796051755390,
       "tag": "0020_batch_sale_pricing",
       "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1796057242131,
+      "tag": "0021_simple_inventory",
+      "breakpoints": true
     }
   ]
 }

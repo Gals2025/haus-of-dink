@@ -3,7 +3,7 @@ import Link from "next/link";
 import { requirePermission, hasPermission } from "@/server/auth/authorize";
 import {
   ArrowUpRight, BarChart3, Boxes, ClipboardList, History, LayoutDashboard, ShoppingCart,
-  Megaphone, Package, Settings, Shapes, ShieldCheck, Tags, Users,
+  Megaphone, Package, Settings, ShieldCheck, Tags, Users,
 } from "lucide-react";
 import { Brand } from "@/components/layout/brand";
 import { AdminNavLink } from "@/components/layout/admin-nav-link";
@@ -24,7 +24,6 @@ const navigationGroups = [
     items: [
       { href: "/admin/inventory", label: "Inventory", permission: "inventory:read", icon: Boxes },
       { href: "/admin/products", label: "Products", permission: "inventory:read", icon: Package },
-      { href: "/admin/variants", label: "Variant management", permission: "inventory:read", icon: Shapes },
       { href: "/admin/catalog", label: "Categories & brands", permission: "inventory:read", icon: Tags },
     ],
   },

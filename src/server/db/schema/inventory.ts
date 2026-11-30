@@ -72,5 +72,5 @@ export const inventoryMovements = pgTable("inventory_movements", {
 
 export const inventorySettings = pgTable("inventory_settings", {
   id: integer("id").primaryKey().default(1),
-  defaultMode: text("default_mode").default("availability_only").notNull(),
+  defaultMode: text("default_mode").default("counted").notNull(),
 }, (t) => [check("inventory_settings_valid", sql`${t.id} = 1 AND ${t.defaultMode} IN ('counted', 'availability_only')`)]);

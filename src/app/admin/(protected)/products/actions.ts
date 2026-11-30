@@ -1,5 +1,5 @@
 "use server";
-import { createProductVariant, updateProductVariant, deleteProductVariant } from "@/server/catalog/variant-mutations";
+import { createInitialProductSku, updateProductVariant, deleteProductVariant } from "@/server/catalog/variant-mutations";
 import { createCatalogOption } from "@/server/catalog/option-mutations";
 import { revalidatePath } from "next/cache";
 import { getPermissionSession } from "@/server/auth/authorize";
@@ -29,8 +29,8 @@ export async function createProductOption(kind: unknown, input: unknown) {
   return result;
 }
 
-export async function addProductVariant(input: unknown) {
-  const result = await createProductVariant(input);
+export async function addProductSku(input: unknown) {
+  const result = await createInitialProductSku(input);
   if (result.ok) {
     try {
       revalidatePath(`/admin/products/${result.productId}`);

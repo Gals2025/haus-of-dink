@@ -2,6 +2,15 @@
 
 import { revalidatePath } from "next/cache";
 import { purchasingOptions, receivingBranch, savePurchasing } from "@/server/purchasing/service";
+import { receiptInput } from "@/server/purchasing/contracts";
+
+export async function postStockReceipt(requestId: string, input: unknown) {
+  const receipt = receiptInput.safeParse(input);
+  if (!receipt.success || receipt.data.lines.some(line => line.unitSalePrice === undefined)) {
+    return { ok: false as const, error: "Choose a supplier and enter a quantity, unit cost, and unit sale price for each product." };
+  }
+  return savePurchase(requestId, receipt.data);
+}
 
 export async function savePurchase(requestId: string, input: unknown) {
   const result = await savePurchasing(requestId, input);

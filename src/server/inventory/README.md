@@ -4,9 +4,9 @@ Inventory is held per existing catalog variant and location. `available = on_han
 
 ## Admin workflow
 
-Open **Admin → Inventory**. Search by product/SKU, choose a location, and filter all/low/out-of-stock. Zero-stock SKUs are included even before their first movement. Low stock includes zero and uses the per-balance reorder level (initially 5). This phase displays reorder levels; changing thresholds and managing locations have no admin forms yet.
+Open **Admin → Inventory**. Search by product or SKU, choose a location, and check on-hand, reserved, and available units. Products appear at zero before their first receipt or adjustment. Low stock includes zero and uses the per-balance reorder level (initially 5). A product with existing stock under several SKUs shows the total and a per-SKU breakdown.
 
-Choose **Record movement** next to a SKU. Opening stock must be that SKU/location's first movement. Purchases, returns, positive/negative corrections, damage, loss and cancelled-sale restocks require a positive integer quantity and a reason. Quantities are deltas, never replacement balances. Reference should identify the source document. Movement history records the actor, time, reference, reason and before/after balances. Correct mistakes with compensating entries; history cannot be edited, deleted or truncated.
+Choose **Receive stock** for supplier deliveries. Choose **Adjust stock** to enter a physical count or record a specific change. Migration 0021 adds a checked adjustment function that validates the starting count under the SKU lock, then writes the difference through the movement ledger. Movement history records the actor, time, reference, reason, and before/after balances. Correct mistakes with compensating entries.
 
 | Permission | staff | admin | super_admin |
 | --- | --- | --- | --- |
@@ -84,9 +84,10 @@ No new migration is required; the catalog audit migration must be installed.
 `product_variants.inventory_mode` is either `counted` or `availability_only`.
 `sales_enabled` is a manual sales switch for both modes. Existing variants migrate
 as counted with sales enabled, preserving every balance, reservation and movement.
-New variants default to availability only; a super administrator can change the
-new-SKU default under Settings → Inventory defaults. Active availability-only
-variants start with sales enabled. Product/variant active status still applies.
+Migration 0018 originally set availability-only as the default. Migration 0021
+sets the default to counted and preserves the mode of each existing SKU. The
+admin product form explicitly creates one counted SKU. Active availability-only
+SKUs use their existing sales setting. Product and SKU active status still applies.
 
 Inventory → Stock counting & availability provides per-SKU selection and bulk
 updates. Inventory writers can change selected modes or pause/resume sales.

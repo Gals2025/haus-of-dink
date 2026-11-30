@@ -8,23 +8,18 @@ import type { ProductOptions } from "@/server/catalog/service";
 import { updateCatalogProduct } from "./actions";
 
 import { savePurchase } from "../inventory/receiving/actions";
-import { phpCents, type PurchasingOptions } from "@/server/purchasing/contracts";
+import { phpCents } from "@/server/purchasing/contracts";
 import { uploadThumbnail } from "./upload-thumbnail";
 import { maxProductImageSize,productImageTypes } from "@/server/catalog/image-contracts";
-import { SupplierCreator } from "./supplier-creator";
 import { OptionCreator } from "./option-creator";
 
 const control = "mt-1 block w-full rounded-md border bg-background p-3 disabled:opacity-60";
-export function ProductForm({ product, options, suppliers: initialSuppliers = [], onCreated }: { product?: Product; options: ProductOptions; suppliers?: PurchasingOptions["suppliers"]; onCreated?: (id:string,warning?:string)=>void }) {
+export function ProductForm({ product, options, onCreated }: { product?: Product; options: ProductOptions; onCreated?: (id:string,warning?:string)=>void }) {
   const router = useRouter();
-  const [addedSuppliers,setAddedSuppliers]=useState<PurchasingOptions["suppliers"]>([]);
-  const suppliers=[...initialSuppliers,...addedSuppliers.filter(s=>!initialSuppliers.some(i=>i.id===s.id))];
   const [thumbnail,setThumbnail]=useState<File|null>(null);
   const [createdId,setCreatedId]=useState("");
   const [price,setPrice]=useState("");
   const [sku,setSku]=useState("");
-  const [mode,setMode]=useState("default");
-  const [selectedSuppliers,setSelectedSuppliers]=useState<Record<string,{purchaseCode:string;cost:string}>>({});
   const [requestId]=useState(()=>crypto.randomUUID());
 
   const initial: ProductInput = product ? {
@@ -53,11 +48,11 @@ export function ProductForm({ product, options, suppliers: initialSuppliers = []
       setMessage("Check the highlighted fields."); return;
     }
     if(!product&&phpCents(price)===null){setMessage("Enter a PHP selling price with up to two decimal places.");return;}
-    if(Object.values(selectedSuppliers).some(s=>s.cost!==""&&phpCents(s.cost)===null)){setMessage("Enter supplier costs in PHP with up to two decimal places.");return;}
     setFieldErrors({}); setMessage("");
     startTransition(async () => {
       try {
-        const result = product ? await updateCatalogProduct(product.id, changedProductFields(initial, parsed.data)) : await savePurchase(requestId,{...parsed.data,action:"product.create",price:phpCents(price),sku,inventoryMode:mode,suppliers:Object.entries(selectedSuppliers).map(([supplierId,v])=>({supplierId,purchaseCode:v.purchaseCode,defaultCost:v.cost===""?null:phpCents(v.cost)}))});
+        const result = product ? await updateCatalogProduct(product.id, changedProductFields(initial, parsed.data))
+          : await savePurchase(requestId, { ...parsed.data, action: "product.create", price: phpCents(price), sku, inventoryMode: "counted" });
         if (!result.ok) { setMessage(result.error); return; }
         setSaved(true);
         const id="productId" in result?result.productId:result.id;
@@ -86,12 +81,14 @@ export function ProductForm({ product, options, suppliers: initialSuppliers = []
           <option value="">Select category</option>{categories.map((c) => <option key={c.id} value={c.id} disabled={c.status !== "active" && c.id !== product?.categoryId}>{c.name}{c.status !== "active" ? " (inactive)" : ""}</option>)}</select>{error("categoryId")}</label><OptionCreator kind="category" onCreated={(option) => { setAddedCategories((old) => [...old, option]); set("categoryId", option.id); }} /></div>
       </div>
       {!product&&<div className="space-y-4">
-        <label className="block text-sm">Selling price (PHP)<input required inputMode="decimal" value={price} onChange={e=>setPrice(e.target.value)} className={control}/></label>
-        <label className="block text-sm">Inventory mode<select value={mode} onChange={e=>setMode(e.target.value)} className={control}><option value="default">Use store default</option><option value="counted">Count stock</option><option value="availability_only">Available / not available</option></select></label>
-        <details><summary>Suppliers (optional)</summary><SupplierCreator onCreated={s=>{setAddedSuppliers(old=>[...old,s]);setSelectedSuppliers(old=>({...old,[s.id]:{purchaseCode:"",cost:""}}));}}/><p className="my-2 text-sm">One selling SKU can have several suppliers. Costs below are purchase defaults in PHP.</p>{suppliers.map(s=><div key={s.id} className="my-3 rounded border p-3"><label><input type="checkbox" checked={Boolean(selectedSuppliers[s.id])} onChange={e=>setSelectedSuppliers(old=>{const next={...old};if(e.target.checked)next[s.id]={purchaseCode:"",cost:""};else delete next[s.id];return next;})}/> {s.name}</label>{selectedSuppliers[s.id]&&<div className="grid gap-2 sm:grid-cols-2"><label>Supplier code<input className={control} value={selectedSuppliers[s.id]!.purchaseCode} maxLength={100} onChange={e=>setSelectedSuppliers(old=>({...old,[s.id]:{...old[s.id]!,purchaseCode:e.target.value}}))}/></label><label>Default unit cost (PHP)<input className={control} inputMode="decimal" value={selectedSuppliers[s.id]!.cost} onChange={e=>setSelectedSuppliers(old=>({...old,[s.id]:{...old[s.id]!,cost:e.target.value}}))}/></label></div>}</div>)}</details>
-        <details><summary>Advanced: manual SKU</summary><input aria-label="Manual SKU" maxLength={100} value={sku} onChange={e=>setSku(e.target.value)} className={control}/><p className="text-sm">Leave blank to generate a unique SKU. Add physical variants later from product details.</p></details>
+        <label className="block text-sm">Base sale price (PHP)<input required inputMode="decimal" value={price}
+          onChange={e => setPrice(e.target.value)} className={control}/>
+          <span className="mt-1 block text-xs text-muted-foreground">Used for units added without a batch sale price.</span>
+        </label>
+        <details><summary>Set SKU manually</summary><input aria-label="Manual SKU" maxLength={100} value={sku}
+          onChange={e => setSku(e.target.value)} className={control}/><p className="text-sm">Leave blank to generate a unique SKU.</p></details>
         <label className="block text-sm">Thumbnail (optional)<input type="file" accept={productImageTypes.join(",")} className={control} onChange={e=>{const file=e.target.files?.[0]??null;if(file&&(!productImageTypes.some(t=>t===file.type)||file.size>maxProductImageSize||file.size===0)){setMessage("Choose a JPEG, PNG, WebP or AVIF image up to 5 MB.");e.target.value="";setThumbnail(null);return;}setThumbnail(file);}}/></label>
-        <p className="text-sm">Your product and selling SKU save together. The optional thumbnail uploads after the product is saved.</p>
+        <p className="text-sm">Stock starts at 0. Use Inventory to receive deliveries or enter an opening count.</p>
       </div>}
       <label className="block text-sm">Short description<textarea name="shortDescription" maxLength={500} rows={3} value={values.shortDescription ?? ""} onChange={(e) => set("shortDescription", e.target.value || null)} {...accessibility("shortDescription")} className={control} />{error("shortDescription")}</label>
       <label className="block text-sm">Description<textarea name="description" maxLength={20000} rows={7} value={values.description ?? ""} onChange={(e) => set("description", e.target.value || null)} {...accessibility("description")} className={control} />{error("description")}</label>

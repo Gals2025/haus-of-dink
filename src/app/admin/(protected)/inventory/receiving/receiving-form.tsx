@@ -7,7 +7,7 @@ import { phpCents, receiptInput, receivingUnitCost, receivingUnitSalePrice, type
 import type { ProductOptions } from "@/server/catalog/service";
 import { ProductForm } from "../../products/product-form";
 import { SupplierCreator } from "../../products/supplier-creator";
-import { loadReceivingBranch, refreshPurchaseOptions, savePurchase } from "./actions";
+import { loadReceivingBranch, postStockReceipt, refreshPurchaseOptions } from "./actions";
 
 const control = "mt-1 w-full rounded-md border bg-background p-2";
 const centavosPerPeso = BigInt(100);
@@ -42,6 +42,7 @@ export function ReceivingForm({ options, productOptions, initialVariant = "", in
   const [date, setDate] = useState(manilaDate);
   const [reference, setReference] = useState("");
   const [lines, setLines] = useState(() => [newLine(initialVariant)]);
+  const [search, setSearch] = useState("");
   const [quick, setQuick] = useState(false);
   const [message, setMessage] = useState("");
   const [requestId, setRequestId] = useState(() => crypto.randomUUID());
@@ -54,15 +55,22 @@ export function ReceivingForm({ options, productOptions, initialVariant = "", in
   const branchLoading = Boolean(location && !currentBranch && !branchFailed);
   const branchName = data.locations.find(item => item.id === location)?.name;
   const supplierName = data.suppliers.find(item => item.id === supplier)?.name;
-  const variants = new Map(data.variants.map(variant => [variant.id, variant]));
+  const countedItems = data.variants.filter(item => item.inventoryMode === "counted");
+  const itemsByProduct = Map.groupBy(data.variants, item => item.productId);
+  const variants = new Map(countedItems.map(variant => [variant.id, variant]));
+  const query = search.trim().toLowerCase();
+  const matchingItems = new Set(countedItems.filter(item =>
+    item.name.toLowerCase().includes(query) || item.sku.toLowerCase().includes(query)).map(item => item.id));
+  const nameOf = (item: PurchasingOptions["variants"][number]) =>
+    (itemsByProduct.get(item.productId)?.length ?? 0) > 1 ? `${item.name} · ${item.sku}` : item.name;
   const draft = lines.map(line => {
     const suggested = line.cost === null ? receivingUnitCost(currentBranch, data.costs, supplier, line.variantId) : null;
     const cost = line.cost ?? (suggested === null ? "" : (suggested / 100).toFixed(2));
     const variant = variants.get(line.variantId);
-    const counted = variant?.inventoryMode === "counted";
-    const suggestedSalePrice = branchLoading ? null : receivingUnitSalePrice(currentBranch, variant);
-    const salePrice = counted ? line.salePrice ?? (suggestedSalePrice === null ? "" : (suggestedSalePrice / 100).toFixed(2)) : "";
-    return { ...line, cost, salePrice, counted, unitSalePrice: phpCents(salePrice), quantityValue: receiptQuantity(line.quantity), unitCost: phpCents(cost) };
+    const priorSalePrice = currentBranch?.latestSalePrices.find(price => price.variantId === line.variantId);
+    const suggestedSalePrice = currentBranch ? receivingUnitSalePrice(currentBranch, variant) : null;
+    const salePrice = line.salePrice ?? (suggestedSalePrice === null ? "" : (suggestedSalePrice / 100).toFixed(2));
+    return { ...line, cost, salePrice, priorSalePrice, suggestedSalePrice, unitSalePrice: phpCents(salePrice), quantityValue: receiptQuantity(line.quantity), unitCost: phpCents(cost) };
   });
   const total = draft.reduce((sum, line) => {
     return line.unitCost === null || Number.isNaN(line.quantityValue)
@@ -112,7 +120,7 @@ export function ReceivingForm({ options, productOptions, initialVariant = "", in
       const text = /\.xlsx?$/i.test(file.name)
         ? (await import("@/lib/data-transfer/spreadsheet")).spreadsheetToCsv(await file.arrayBuffer())
         : await file.text();
-      const imported = parseReceiptImport(text, data.variants);
+      const imported = parseReceiptImport(text, countedItems);
       setLines(imported.map(line => ({ ...line, key: crypto.randomUUID() })));
       setMessage("Imported lines are ready for review.");
     } catch (error) {
@@ -123,19 +131,19 @@ export function ReceivingForm({ options, productOptions, initialVariant = "", in
   }
 
   function reviewBatch() {
-    if (draft.some(line => line.counted && line.unitSalePrice === null)) {
-      setMessage("Enter a PHP unit sale price with up to two decimals for every counted SKU.");
+    if (draft.some(line => line.variantId && line.unitSalePrice === null)) {
+      setMessage("Enter a PHP unit sale price with up to two decimals for each product.");
       return;
     }
     const parsed = receiptInput.safeParse({
       action: "receipt.post", supplierId: supplier, locationId: location, deliveryDate: date, reference,
       lines: draft.map(line => ({ variantId: line.variantId, quantity: line.quantityValue, unitCost: line.unitCost,
-        ...(line.counted ? { unitSalePrice: line.unitSalePrice } : {}),
+        unitSalePrice: line.unitSalePrice,
       })),
     });
     if (!parsed.success) {
       const detail = parsed.error.issues.find(issue => issue.code === "custom");
-      setMessage(detail?.message ?? "Choose a supplier, branch, delivery date, and SKUs. Enter whole quantities and PHP costs with up to two decimals.");
+      setMessage(detail?.message ?? "Choose a supplier, branch and product. Enter whole quantities and PHP amounts with up to two decimals.");
       return;
     }
     setReview(parsed.data);
@@ -146,14 +154,15 @@ export function ReceivingForm({ options, productOptions, initialVariant = "", in
     if (!review) return;
     start(async () => {
       try {
-        const result = await savePurchase(requestId, review);
+        const result = await postStockReceipt(requestId, review);
         if (!result.ok) {
           setMessage(result.error);
           return;
         }
         setPosted(true);
         setQuick(false);
-        setMessage(`Batch posted. Receipt ${result.id}`);
+        const units = review.lines.reduce((total, line) => total + line.quantity, 0);
+        setMessage(`${units} ${units === 1 ? "unit" : "units"} added to ${branchName ?? "inventory"}.`);
         await refreshBranch(review.locationId);
       } catch {
         setMessage("Receipt not confirmed. Check posted batches before retrying. Keep this batch unchanged for a safe retry.");
@@ -163,6 +172,7 @@ export function ReceivingForm({ options, productOptions, initialVariant = "", in
 
   function startBatch() {
     setLines([newLine()]);
+    setSearch("");
     setDate(manilaDate());
     setReference("");
     setRequestId(crypto.randomUUID());
@@ -182,34 +192,49 @@ export function ReceivingForm({ options, productOptions, initialVariant = "", in
           <option value="">Choose branch</option>
           {data.locations.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
         </select></label>
-        <label>Delivery date<input type="date" required className={control} value={date}
-          onChange={event => { setDate(event.target.value); setReview(null); }}/></label>
-        <label>Delivery / invoice reference (optional)<input className={control} maxLength={200} value={reference}
-          onChange={event => { setReference(event.target.value); setReview(null); }}/></label>
       </div>
       <SupplierCreator onCreated={item => {
         setData(old => ({ ...old, suppliers: [...old.suppliers, item].sort((a, b) => a.name.localeCompare(b.name)) }));
         selectSupplier(item.id);
       }}/>
-      <div className="flex flex-wrap gap-3">
+      <details>
+        <summary className="cursor-pointer text-sm">Delivery date and invoice</summary>
+        <div className="mt-3 grid gap-4 sm:grid-cols-2">
+          <label>Delivery date<input type="date" required className={control} value={date}
+            onChange={event => { setDate(event.target.value); setReview(null); }}/></label>
+          <label>Invoice reference (optional)<input className={control} maxLength={200} value={reference}
+            onChange={event => { setReference(event.target.value); setReview(null); }}/></label>
+        </div>
+      </details>
+      {countedItems.length > 8 && <label className="block max-w-sm text-sm">Find a product
+        <input type="search" className={control} value={search} onChange={event => setSearch(event.target.value)} />
+        {query && !matchingItems.size && <span className="text-muted-foreground">No matching products.</span>}
+      </label>}
+      {!countedItems.length && <p>No products with stock counting enabled. <Link href="/admin/inventory/modes" className="underline">Enable stock counting</Link></p>}
+      <div className="flex flex-wrap gap-3 text-sm">
         {productOptions && <button type="button" className="underline" onClick={() => setQuick(!quick)}>
           {quick ? "Close new product" : "Quick add product"}
         </button>}
-        <a download="supplier-receipt-template.csv" href={receiptCsvTemplate} className="underline">Download receipt template</a>
-        <label className="underline">Import CSV / XLS / XLSX
-          <input className="block" type="file" accept=".csv,.xls,.xlsx" onChange={event => {
-            const file = event.target.files?.[0];
-            if (file) void importFile(file);
-            event.target.value = "";
-          }}/>
-        </label>
+        <details><summary className="cursor-pointer">Import receipt</summary>
+          <div className="mt-3 space-y-2">
+            <a download="supplier-receipt-template.csv" href={receiptCsvTemplate} className="underline">Download receipt template</a>
+            <label className="block">CSV, XLS or XLSX
+              <input className="block" type="file" accept=".csv,.xls,.xlsx" onChange={event => {
+                const file = event.target.files?.[0];
+                if (file) void importFile(file);
+                event.target.value = "";
+              }}/>
+            </label>
+          </div>
+        </details>
       </div>
-      {draft.map((line, index) => <div key={line.key} className="grid items-end gap-3 rounded border p-3 sm:grid-cols-2 xl:grid-cols-[2fr_1fr_1fr_1fr_auto]">
+      {draft.map((line, index) => <div key={line.key} className="grid items-start gap-3 rounded-xl border bg-card p-4 sm:grid-cols-2 xl:grid-cols-[2fr_1fr_1fr_1fr_auto]">
         <label>Product {index + 1}<select className={control} value={line.variantId}
           onChange={event => editLine(line.key, { variantId: event.target.value, cost: null, salePrice: null })}>
-          <option value="">Choose product / SKU</option>
-          {data.variants.map(item => <option key={item.id} value={item.id}>
-            {item.name} · {item.sku}{item.inventoryMode === "availability_only" ? " (not counted)" : ""}
+          <option value="">Choose product</option>
+          {countedItems.filter(item => item.id === line.variantId || matchingItems.has(item.id)).map(item => <option key={item.id} value={item.id}
+            disabled={item.id !== line.variantId && lines.some(other => other.variantId === item.id)}>
+            {nameOf(item)}
           </option>)}
         </select></label>
         <label>Quantity<input inputMode="numeric" className={control} value={line.quantity}
@@ -217,37 +242,42 @@ export function ReceivingForm({ options, productOptions, initialVariant = "", in
         <label>Unit purchase cost (PHP)<input inputMode="decimal" className={control} value={line.cost}
           onChange={event => editLine(line.key, { cost: event.target.value })}/></label>
         <label>Unit sale price (PHP)<input inputMode="decimal" className={control} value={line.salePrice}
-          disabled={!line.counted} placeholder={line.counted ? (branchLoading ? "Loading suggestion…" : "") : (line.variantId ? "Counted stock only" : "")}
-          onChange={event => editLine(line.key, { salePrice: event.target.value })}/></label>
-        <button type="button" disabled={lines.length === 1} className="p-2 underline disabled:opacity-50" onClick={() => {
+          disabled={!line.variantId} placeholder={line.variantId && branchLoading ? "Loading suggestion…" : ""}
+          onChange={event => editLine(line.key, { salePrice: event.target.value })}/>
+          {line.suggestedSalePrice !== null && <span className="mt-1 block text-xs text-muted-foreground">
+            {line.priorSalePrice ? "Last receipt at this branch" : "Base sale price"} {formatPhp(line.suggestedSalePrice)}
+          </span>}
+        </label>
+        {lines.length > 1 && <button type="button" aria-label={`Remove product ${index + 1}`} className="self-start p-2 underline" onClick={() => {
           setLines(old => old.filter(item => item.key !== line.key));
           setReview(null);
-        }}>Remove</button>
+        }}>Remove</button>}
       </div>)}
       <button type="button" disabled={lines.length >= 100} className="rounded border px-4 py-2 disabled:opacity-50" onClick={() => {
         setLines(old => [...old, newLine()]);
         setReview(null);
       }}>Add another product</button>
       <p className="text-xl">Purchase total {formatPhp(total)}</p>
-      <button type="button" disabled={branchLoading} className="rounded border px-4 py-2 disabled:opacity-50" onClick={reviewBatch}>Review batch</button>
+      {!review && <button type="button" disabled={branchLoading || !countedItems.length}
+        className="rounded-md bg-primary px-4 py-2 text-primary-foreground disabled:opacity-50" onClick={reviewBatch}>Review receipt</button>}
       {review && <section className="space-y-3 rounded border p-4" aria-label="Batch review">
-        <h2 className="text-xl">Review batch</h2>
+        <h2 className="text-xl">Review receipt</h2>
         <p>{supplierName} · {branchName} · {review.deliveryDate}{review.reference ? ` · ${review.reference}` : ""}</p>
         <ul className="space-y-1 text-sm">{review.lines.map(line => {
-          const variant = variants.get(line.variantId);
-          return <li key={line.variantId}>{variant?.name} ({variant?.sku}) · {line.quantity} × {formatPhp(line.unitCost)} cost
+          const item = variants.get(line.variantId);
+          return <li key={line.variantId}>{item && nameOf(item)} · {line.quantity} × {formatPhp(line.unitCost)} cost
             {line.unitSalePrice !== undefined && ` · ${formatPhp(line.unitSalePrice)} sale price each`}
-            {variant?.inventoryMode === "availability_only" ? " · purchase only" : ""}
           </li>;
         })}</ul>
         <p className="font-medium">Purchase total {formatPhp(total)}</p>
-        <p className="text-sm">Confirmation posts all lines together. Posted batches are permanent.</p>
-        <button type="button" className="rounded bg-primary px-4 py-3 text-primary-foreground" onClick={postBatch}>Confirm receipt</button>
+        <button type="button" className="rounded bg-primary px-4 py-3 text-primary-foreground" onClick={postBatch}>
+          {pending ? "Receiving…" : "Confirm receipt"}
+        </button>
       </section>}
     </fieldset>}
     {quick && productOptions && !posted && <fieldset disabled={pending || importing} className="rounded border p-4">
       <h2 className="mb-4 text-2xl">New product</h2>
-      <ProductForm options={productOptions} suppliers={data.suppliers} onCreated={async (id, warning) => {
+      <ProductForm options={productOptions} onCreated={async (id, warning) => {
         const next = await refreshPurchaseOptions();
         setData(next);
         const variant = next.variants.find(item => item.productId === id);
@@ -273,7 +303,7 @@ export function ReceivingForm({ options, productOptions, initialVariant = "", in
       {!location && <p>Select a branch to view its batches.</p>}
       {branchLoading && <p role="status">Loading branch costs, sale prices, and batches…</p>}
       {branchFailed && <div className="space-y-2">
-        <p role="status">Could not load branch costs, sale prices, or batches. Enter costs manually and check the catalog sale prices before posting.</p>
+        <p role="status">Could not load branch costs, prices, or receipts. Enter the cost and sale price manually or retry.</p>
         <button type="button" disabled={pending} className="underline disabled:opacity-50" onClick={() => {
           setReview(null);
           void refreshBranch(location);

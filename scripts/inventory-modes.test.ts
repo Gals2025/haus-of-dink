@@ -73,12 +73,12 @@ test("mixed inventory modes preserve counted stock and support availability-only
   await configure(b.id,"counted",true,{[mainLocationId]:1});
   assert.equal((await f.db.select().from(f.schema.inventoryBalances).where(eq(f.schema.inventoryBalances.variantId,b.id)))[0]?.onHand,1);
   // New variants inherit the store default; fixtures remain explicitly counted.
-  const created=await f.db.insert(f.schema.productVariants).values({productId:a.productId,sku:"DEFAULT-MODE",price:100}).returning();
-  assert.equal(created[0]?.inventoryMode,"availability_only");
-  await f.db.insert(f.schema.inventorySettings).values({id:1,defaultMode:"counted"});
   const counted=await f.db.insert(f.schema.productVariants).values({productId:a.productId,sku:"COUNTED-DEFAULT",price:100}).returning();
   assert.equal(counted[0]?.inventoryMode,"counted");
-  assert.equal((await f.db.select().from(f.schema.productVariants).where(eq(f.schema.productVariants.id,created[0]!.id)))[0]?.inventoryMode,"availability_only");
+  await f.db.insert(f.schema.inventorySettings).values({id:1,defaultMode:"availability_only"});
+  const created=await f.db.insert(f.schema.productVariants).values({productId:a.productId,sku:"DEFAULT-MODE",price:100}).returning();
+  assert.equal(created[0]?.inventoryMode,"availability_only");
+  assert.equal((await f.db.select().from(f.schema.productVariants).where(eq(f.schema.productVariants.id,counted[0]!.id)))[0]?.inventoryMode,"counted");
   const secondLocation=crypto.randomUUID();
   await f.db.insert(f.schema.inventoryLocations).values({id:secondLocation,name:"Second location"});
   await configure(b.id,"availability_only");

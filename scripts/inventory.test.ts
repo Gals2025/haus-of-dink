@@ -142,6 +142,24 @@ test("inventory ledger, reservations, integrity and current authorization", asyn
       await assert.rejects(db.delete(schema.productVariants).where(eq(schema.productVariants.id, variant)));
       await assert.rejects(db.update(schema.inventoryBalances).set({ onHand: -1 }));
     });
+    await t.test("checked adjustments reject stale counts, preserve reservations, and retry once", async () => {
+      const start = (await balance()).onHand;
+      const adjustment = input("ADJUSTMENT_OUT", 1);
+      const causes = (message: string) => (error: unknown) =>
+        error instanceof DrizzleQueryError && error.cause?.message === message;
+      await assert.rejects(api.change(adjustment, start + 1), causes("Stock count changed"));
+      const reservation = input("RESERVATION", start, { reference: "CHECKED-ADJUSTMENT" });
+      assert.ok((await api.change(reservation)).ok);
+      await assert.rejects(api.change(adjustment, start), causes("Insufficient available stock"));
+      assert.ok((await api.change(input("RESERVATION_RELEASE", start, { reservationId: reservation.requestId }))).ok);
+      const saved = await api.change(adjustment, start);
+      assert.ok(saved.ok);
+      assert.equal((await balance()).onHand, start - 1);
+      assert.ok((await api.change(input("ADJUSTMENT_IN", 3))).ok);
+      assert.deepEqual(await api.change(adjustment, start), saved);
+      await assert.rejects(api.change(adjustment, start + 2), causes("Request ID already used for a different movement"));
+      assert.equal((await balance()).onHand, start + 2);
+    });
   } finally { await client.close(); }
 });
 
@@ -172,14 +190,16 @@ test("grouped inventory stays readable before supplier costing is installed", as
 
     const before = await readStockRows(read, identity, filters, true);
     assert.equal(before.valuationAvailable, false);
-    assert.equal(before.rows.length, 1);
+    assert.equal(before.rows.length, 2);
     const { onHand, reserved, available, stockValue } = before.rows[0]!;
     assert.deepEqual({ onHand, reserved, available, stockValue }, { onHand: 3, reserved: 1, available: 2, stockValue: null });
 
     await client.exec(migrations[valuationIndex]!.sql.join("\n"));
     const after = await readStockRows(read, identity, filters, true);
     assert.equal(after.valuationAvailable, true);
-    assert.deepEqual(after.rows, [{ ...before.rows[0], stockValue: String(3 * variant.cost) }]);
+    assert.deepEqual(after.rows, [{ ...before.rows[0], stockValue: String(3 * variant.cost) }, { ...before.rows[1], stockValue: "0" }]);
+    const inStockProduct = await readStockRows(read, identity, stockFilters.parse({ search: data.variants[1]!.sku, status: "out" }), true);
+    assert.equal(inStockProduct.rows.length, 0);
 
     const unrelated = new DrizzleQueryError("select missing", [], Object.assign(new Error("column b.reorder_level does not exist"), { code: "42703" }));
     let attempts = 0;

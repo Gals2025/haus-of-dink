@@ -91,7 +91,7 @@ test("reconciliation rejects the wrong database, schema drift and missing baseli
   }
 });
 
-test("batch pricing upgrade keeps legacy order prices and assigns existing reservations to stock", async () => {
+test("batch pricing and counted defaults preserve existing stock, reservations and order prices", async () => {
   const client = new PGlite();
   const location = "00000000-0000-4000-8000-000000000001";
   const variant = crypto.randomUUID();
@@ -99,9 +99,14 @@ test("batch pricing upgrade keeps legacy order prices and assigns existing reser
   const order = crypto.randomUUID();
   try {
     const files = readMigrationFiles({ migrationsFolder: folder });
-    const newest = files.at(-1);
-    assert.ok(newest);
-    for (const file of files.slice(0,-1)) {
+    const { entries } = JSON.parse(await readFile(`${folder}/meta/_journal.json`, "utf8")) as {
+      entries: { tag: string; when: number }[];
+    };
+    const batchMigration = entries.find(entry => entry.tag === "0020_batch_sale_pricing");
+    assert.ok(batchMigration);
+    const batchIndex = files.findIndex(file => file.folderMillis === batchMigration.when);
+    assert.ok(batchIndex >= 0);
+    for (const file of files.slice(0, batchIndex)) {
       for (const statement of file.sql) await client.exec(statement);
     }
     await client.exec(`
@@ -119,11 +124,20 @@ test("batch pricing upgrade keeps legacy order prices and assigns existing reser
         'locationId','${location}','items',jsonb_build_array(jsonb_build_object('variantId','${variant}','quantity',2)),
         'notes','','promotionCode',''));
     `);
-    for (const statement of newest.sql) await client.exec(statement);
-    const result = await client.query(`select i.unit_price, i.price_tiers, a.remaining as held, l.remaining as on_hand
+    for (const statement of files[batchIndex]!.sql) await client.exec(statement);
+    const preservedOrder = () => client.query(`select i.unit_price, i.price_tiers, a.remaining as held, l.remaining as on_hand
       from order_items i join inventory_reservation_lots a on a.reservation_id=i.reservation_id
       join inventory_price_lots l on l.id=a.lot_id where i.order_id=$1`, [order]);
-    assert.deepEqual(result.rows, [{ unit_price: 450000, price_tiers: null, held: 2, on_hand: 5 }]);
+    const before = (await preservedOrder()).rows;
+    assert.deepEqual(before, [{ unit_price: 450000, price_tiers: null, held: 2, on_hand: 5 }]);
+    await client.exec(`insert into inventory_settings(id, default_mode) values (1, 'availability_only');
+      insert into product_variants (product_id, sku, price)
+        select id, 'LEGACY-UNCOUNTED', 450000 from products where slug='batch-upgrade-product';`);
+    await client.exec(await migration("0021_simple_inventory"));
+    assert.deepEqual((await preservedOrder()).rows, before);
+    assert.deepEqual((await client.query(`select inventory_default_mode() as default_mode,
+      (select inventory_mode from product_variants where sku='LEGACY-UNCOUNTED') as legacy_mode`)).rows,
+      [{ default_mode: "counted", legacy_mode: "availability_only" }]);
     await client.query("update product_variants set price=500000 where id=$1", [variant]);
     assert.deepEqual((await client.query("select sale_price_tiers($1,$2,3) as tiers", [variant,location])).rows,
       [{ tiers: [{ quantity: 3, unitPrice: 500000 }] }]);

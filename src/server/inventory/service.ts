@@ -10,12 +10,12 @@ export function createInventory(deps: {
   authorize: typeof getPermissionSession;
   apply: (query: ReturnType<typeof applyStockQuery>) => Promise<string | undefined>;
 }) {
-  return { async change(input: unknown): Promise<StockResult> {
+  return { async change(input: unknown, expectedOnHand?: number): Promise<StockResult> {
     const parsed = stockChange.safeParse(input);
     if (!parsed.success) return { ok: false, error: "Check the SKU, quantity, reason and reservation details." };
     const identity = await deps.authorize(inventoryPermission(parsed.data.type));
     if (!identity) return { ok: false, error: "Access denied. Sign in with an authorized account." };
-    const id = await deps.apply(applyStockQuery(identity, parsed.data));
+    const id = await deps.apply(applyStockQuery(identity, parsed.data, expectedOnHand));
     return id ? { ok: true, movementId: id } : { ok: false, error: "Access denied. Your account or session may have changed." };
   } };
 }
