@@ -53,6 +53,13 @@ export function receivingBranchQuery(identity: AuthSession, locationId: string) 
     from branch_receipts r join stock_receipt_lines l on l.receipt_id = r.id
     order by r.supplier_id, l.variant_id, r.created_at desc, r.id desc
   ),
+  latest_sale_prices as (
+    select distinct on (l.variant_id)
+      l.variant_id as "variantId", l.unit_sale_price as "unitSalePrice"
+    from branch_receipts r join stock_receipt_lines l on l.receipt_id = r.id
+    where l.unit_sale_price is not null
+    order by l.variant_id, r.created_at desc, r.id desc
+  ),
   batches as (
     select r.id, s.name as supplier, r.delivery_date::text as "deliveryDate", r.reference, r.created_at,
       sum(l.unit_cost::bigint * l.quantity)::text as total,
@@ -66,6 +73,7 @@ export function receivingBranchQuery(identity: AuthSession, locationId: string) 
   select jsonb_build_object(
     'locationId', loc.id,
     'latestCosts', coalesce((select jsonb_agg(c) from latest_costs c), '[]'),
+    'latestSalePrices', coalesce((select jsonb_agg(p) from latest_sale_prices p), '[]'),
     'batches', coalesce((select jsonb_agg(to_jsonb(b) - 'created_at' order by b.created_at desc, b.id desc) from batches b), '[]')
   ) as data from selected_location loc`;
 }

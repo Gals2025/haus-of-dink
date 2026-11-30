@@ -3,7 +3,7 @@
 import { useRef, useState, useTransition } from "react";
 import Link from "next/link";
 import { parseReceiptImport, receiptCsvTemplate, receiptQuantity } from "@/server/purchasing/receipt-import";
-import { phpCents, receiptInput, receivingUnitCost, type PurchasingOptions, type ReceiptInput, type ReceivingBranch } from "@/server/purchasing/contracts";
+import { phpCents, receiptInput, receivingUnitCost, receivingUnitSalePrice, type PurchasingOptions, type ReceiptInput, type ReceivingBranch } from "@/server/purchasing/contracts";
 import type { ProductOptions } from "@/server/catalog/service";
 import { ProductForm } from "../../products/product-form";
 import { SupplierCreator } from "../../products/supplier-creator";
@@ -60,7 +60,8 @@ export function ReceivingForm({ options, productOptions, initialVariant = "", in
     const cost = line.cost ?? (suggested === null ? "" : (suggested / 100).toFixed(2));
     const variant = variants.get(line.variantId);
     const counted = variant?.inventoryMode === "counted";
-    const salePrice = counted ? line.salePrice ?? (variant.price / 100).toFixed(2) : "";
+    const suggestedSalePrice = branchLoading ? null : receivingUnitSalePrice(currentBranch, variant);
+    const salePrice = counted ? line.salePrice ?? (suggestedSalePrice === null ? "" : (suggestedSalePrice / 100).toFixed(2)) : "";
     return { ...line, cost, salePrice, counted, unitSalePrice: phpCents(salePrice), quantityValue: receiptQuantity(line.quantity), unitCost: phpCents(cost) };
   });
   const total = draft.reduce((sum, line) => {
@@ -93,8 +94,8 @@ export function ReceivingForm({ options, productOptions, initialVariant = "", in
   function selectBranch(locationId: string) {
     setLocation(locationId);
     setReview(null);
-    setMessage(location && locationId && lines.some(line => line.cost !== null)
-      ? "Check your entered costs against the invoice for this branch." : "");
+    setMessage(location && locationId && lines.some(line => line.cost !== null || line.salePrice !== null)
+      ? "Review your entered costs and sale prices for this branch." : "");
     void refreshBranch(locationId);
   }
 
@@ -216,7 +217,7 @@ export function ReceivingForm({ options, productOptions, initialVariant = "", in
         <label>Unit purchase cost (PHP)<input inputMode="decimal" className={control} value={line.cost}
           onChange={event => editLine(line.key, { cost: event.target.value })}/></label>
         <label>Unit sale price (PHP)<input inputMode="decimal" className={control} value={line.salePrice}
-          disabled={!line.counted} placeholder={line.variantId ? "Counted stock only" : ""}
+          disabled={!line.counted} placeholder={line.counted ? (branchLoading ? "Loading suggestion…" : "") : (line.variantId ? "Counted stock only" : "")}
           onChange={event => editLine(line.key, { salePrice: event.target.value })}/></label>
         <button type="button" disabled={lines.length === 1} className="p-2 underline disabled:opacity-50" onClick={() => {
           setLines(old => old.filter(item => item.key !== line.key));
@@ -270,9 +271,9 @@ export function ReceivingForm({ options, productOptions, initialVariant = "", in
     <section className="space-y-3" aria-busy={branchLoading}>
       <h2 className="text-2xl">Posted batches{branchName ? ` · ${branchName}` : ""}</h2>
       {!location && <p>Select a branch to view its batches.</p>}
-      {branchLoading && <p role="status">Loading branch costs and batches…</p>}
+      {branchLoading && <p role="status">Loading branch costs, sale prices, and batches…</p>}
       {branchFailed && <div className="space-y-2">
-        <p role="status">Could not load branch costs and batches. You can enter actual costs manually.</p>
+        <p role="status">Could not load branch costs, sale prices, or batches. Enter costs manually and check the catalog sale prices before posting.</p>
         <button type="button" disabled={pending} className="underline disabled:opacity-50" onClick={() => {
           setReview(null);
           void refreshBranch(location);

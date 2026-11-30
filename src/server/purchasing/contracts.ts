@@ -30,6 +30,7 @@ export type PurchasingOptions={suppliers:{id:string;name:string;contact:string}[
 export type ReceivingBranch = {
  locationId: string;
  latestCosts: { supplierId: string; variantId: string; unitCost: number }[];
+ latestSalePrices: { variantId: string; unitSalePrice: number }[];
  batches: {
   id: string;
   supplier: string;
@@ -51,6 +52,15 @@ export function receivingUnitCost(
   ?? defaults.find(cost => cost.supplierId === supplierId && cost.variantId === variantId)?.defaultCost
   ?? null;
 }
+
+export function receivingUnitSalePrice(
+ branch: ReceivingBranch | null,
+ variant: PurchasingOptions["variants"][number] | undefined,
+): number | null {
+ if (variant?.inventoryMode !== "counted") return null;
+ return branch?.latestSalePrices.find(price => price.variantId === variant.id)?.unitSalePrice ?? variant.price;
+}
+
 // PHP input is parsed exactly, without floating point multiplication or rounding.
 export function phpCents(value:string):number|null {
  const s=value.trim();if(!/^\d{1,8}(\.\d{1,2})?$/.test(s))return null;

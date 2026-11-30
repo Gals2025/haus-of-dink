@@ -10,7 +10,7 @@ import type { SaleQuote } from "../src/server/commerce/pricing-contracts";
 import { createPurchasing,purchasingOptionsQuery,purchasingQuery,receivingBranchQuery } from "../src/server/purchasing/service";
 import { stockQuery } from "../src/server/inventory/queries";
 import { stockFilters } from "../src/server/inventory/contracts";
-import { phpCents,purchasingInput,receivingUnitCost,type PurchasingOptions,type ReceivingBranch } from "../src/server/purchasing/contracts";
+import { phpCents,purchasingInput,receivingUnitCost,receivingUnitSalePrice,type PurchasingOptions,type ReceivingBranch } from "../src/server/purchasing/contracts";
 import { managementLock } from "../src/server/admin/queries";
 import { parseReceiptImport } from "../src/server/purchasing/receipt-import";
 import { mainLocationId } from "../src/server/inventory/contracts";
@@ -103,7 +103,7 @@ test("supplier receipts, atomic product setup, weighted average and saved sale c
  }finally{await f.client.close();}
 });
 
-test("receipt batches and suggested costs stay scoped to their branch and supplier", async () => {
+test("receiving suggests the latest branch sale price and supplier cost", async () => {
  const f = await catalogFixture();
  try {
   const identity = await f.signIn();
@@ -127,16 +127,18 @@ test("receipt batches and suggested costs stay scoped to their branch and suppli
   const [optionRow] = (await f.db.execute<{ data: PurchasingOptions }>(purchasingOptionsQuery(identity))).rows;
   assert.ok(optionRow);
   const options = optionRow.data;
-  const receive = (locationId: string, supplierId: string, quantity: number, unitCost: number, reference: string) => ({
+  const receivingVariant = options.variants.find(item => item.id === variant.id);
+  assert.ok(receivingVariant);
+  const receive = (locationId: string, supplierId: string, quantity: number, unitCost: number, reference: string, unitSalePrice?: number) => ({
    action: "receipt.post", locationId, supplierId, deliveryDate: "2026-11-13", reference,
-   lines: [{ variantId: variant.id, quantity, unitCost }],
+   lines: [{ variantId: variant.id, quantity, unitCost, unitSalePrice }],
   });
   const branch = async (locationId: string) => {
    const [row] = (await f.db.execute<{ data: ReceivingBranch }>(receivingBranchQuery(identity, locationId))).rows;
    assert.ok(row);
    return row.data;
   };
-  const first = receive(mainLocationId, supplierA, 2, 100, "First delivery");
+  const first = receive(mainLocationId, supplierA, 2, 100, "First delivery", 1200);
   const firstId = await save(first);
   assert.equal(await save(first, firstId), firstId);
   assert.equal((await service(firstId, { ...first, locationId: west.id })).ok, false);
@@ -145,15 +147,19 @@ test("receipt batches and suggested costs stay scoped to their branch and suppli
   assert.equal(receivingUnitCost(emptyWest, options.costs, supplierA, variant.id), 90);
   assert.equal(receivingUnitCost(emptyWest, options.costs, supplierA, crypto.randomUUID()), null);
   assert.equal(receivingUnitCost(null, options.costs, supplierA, variant.id), null);
+  assert.equal(receivingUnitSalePrice(emptyWest, receivingVariant), variant.price);
 
-  const secondId = await save(receive(mainLocationId, supplierA, 1, 175, "Second delivery"));
+  const secondId = await save(receive(mainLocationId, supplierA, 1, 175, "Second delivery", 1350));
   const freeId = await save(receive(mainLocationId, supplierB, 1, 0, "Free sample"));
-  const westId = await save(receive(west.id, supplierA, 3, 250, "West delivery"));
+  const westId = await save(receive(west.id, supplierA, 3, 250, "West delivery", 0));
   const [mainBranch, westBranch] = await Promise.all([branch(mainLocationId), branch(west.id)]);
   assert.equal(receivingUnitCost(mainBranch, options.costs, supplierA, variant.id), 175);
   assert.equal(receivingUnitCost(mainBranch, options.costs, supplierB, variant.id), 0);
   assert.equal(receivingUnitCost(westBranch, options.costs, supplierA, variant.id), 250);
   assert.equal(receivingUnitCost(westBranch, options.costs, supplierB, variant.id), 95);
+  assert.equal(receivingUnitSalePrice(mainBranch, receivingVariant), 1350);
+  assert.equal(receivingUnitSalePrice(westBranch, receivingVariant), 0);
+  assert.equal(receivingUnitSalePrice(mainBranch, { ...receivingVariant, inventoryMode: "availability_only" }), null);
   assert.deepEqual(mainBranch.batches.map(batch => [batch.id, batch.total, batch.lines[0]?.unitCost]), [
    [freeId, "0", 0], [secondId, "175", 175], [firstId, "200", 100],
   ]);
@@ -163,6 +169,8 @@ test("receipt batches and suggested costs stay scoped to their branch and suppli
   assert.deepEqual(balances.map(balance => [balance.locationId, balance.onHand, balance.stockValue]).sort(), [
    [mainLocationId, 4, 375], [west.id, 3, 750],
   ].sort());
+  await save(receive(mainLocationId, supplierB, 1, 190, "Override sale price", 1600));
+  assert.equal(receivingUnitSalePrice(await branch(mainLocationId), receivingVariant), 1600);
   assert.equal((await f.db.execute(receivingBranchQuery(identity, crypto.randomUUID()))).rows.length, 0);
   await f.db.update(f.schema.user).set({ role: "staff" }).where(eq(f.schema.user.id, identity.user.id));
   assert.equal((await f.db.execute(receivingBranchQuery(identity, mainLocationId))).rows.length, 0);
