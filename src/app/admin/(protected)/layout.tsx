@@ -14,7 +14,7 @@ const navigationGroups = [
   {
     label: "Sales & customers",
     items: [
-      { href: "/admin/pos", label: "Point of sale", permission: "pos:sell", icon: ShoppingCart },
+      { href: "/admin/pos", label: "Transaction Center", permission: "pos:sell", icon: ShoppingCart },
       { href: "/admin/orders", label: "Orders", permission: "orders:read", icon: ClipboardList },
       { href: "/admin/customers", label: "Customers", permission: "customers:read", icon: Users },
     ],

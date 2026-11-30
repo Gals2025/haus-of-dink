@@ -65,7 +65,13 @@ export function movementsQuery(identity: AuthSession, filters: StockFilters) {
   const search = `%${filters.search.replace(/[\\%_]/g, "\\$&")}%`;
   return sql`select m.id, v.sku, l.name as location, m.type, m.quantity,
     m.before_on_hand as "beforeOnHand", m.after_on_hand as "afterOnHand", m.before_reserved as "beforeReserved",
-    m.after_reserved as "afterReserved", m.reason, m.reference, coalesce(u.name, 'Guest checkout') as actor, m.created_at::text as "createdAt"
+    m.after_reserved as "afterReserved",
+    case
+      when m.type = 'SALE' and m.reason = 'Point of sale' then 'Transaction Center'
+      when m.type = 'RESERVATION' and m.reason = 'POS sale reservation' then 'Transaction Center reservation'
+      else m.reason
+    end as reason,
+    m.reference, coalesce(u.name, 'Guest checkout') as actor, m.created_at::text as "createdAt"
     from inventory_movements m join product_variants v on v.id = m.variant_id
     join inventory_locations l on l.id = m.location_id left join "user" u on u.id = m.actor_id
     where m.location_id = ${filters.locationId}::uuid and exists (${actor(identity, "inventory:read")})

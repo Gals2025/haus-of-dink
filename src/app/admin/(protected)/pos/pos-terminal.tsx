@@ -181,7 +181,7 @@ export function PosTerminal({ locations, products }: { locations: PosLocation[];
         {method === "cash" && <><label className="block text-sm">Cash received (PHP)<input className={input} inputMode="decimal" value={cash} onChange={event => setCash(event.target.value)} placeholder="0.00" /></label><div className="flex justify-between text-sm"><span>Change due</span><strong>{peso(change)}</strong></div></>}
         {message && <div role="status" className="rounded-md border p-3 text-sm">{message}{receiptId && <><p className="mt-1 break-all text-xs text-muted-foreground">Sale reference: {receiptId}</p>{receipt && <p className="mt-2">{peso(receipt.total)} · {receipt.method.replaceAll("_", " ")}{receipt.method === "cash" ? ` · change ${peso(receipt.change)}` : " · paid"}</p>}<Link href="/admin/orders" className="mt-2 inline-block text-xs underline">View sales and orders</Link></>}</div>}
         <Button className="w-full" disabled={pending || !quote || subtotal <= 0} onClick={checkout}>{pending ? "Recording sale…" : "Complete sale"}</Button>
-        <p className="text-xs text-muted-foreground">Completing records a paid, fulfilled POS order. Stock is deducted only for items with stock counting enabled.</p>
+        <p className="text-xs text-muted-foreground">Completing records a paid, fulfilled in-store order. Stock is deducted only for items with stock counting enabled.</p>
       </CardContent>
     </Card>
   </div>;

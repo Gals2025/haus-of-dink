@@ -7,5 +7,5 @@ export async function createLocation(form:FormData):Promise<{ok:boolean;message:
  try {
    for(const path of ["/admin/inventory/locations","/admin/inventory","/admin/inventory/modes","/admin/inventory/movements","/admin/inventory/adjustments","/admin/pos"])revalidatePath(path);
  } catch { /* The location is committed; do not report a failed creation. */ }
- return {ok:true,message:`${result.location.name} was added. It is now available in the Inventory and POS location lists.`};
+ return {ok:true,message:`${result.location.name} was added. It is now available in the Inventory and Transaction Center location lists.`};
 }

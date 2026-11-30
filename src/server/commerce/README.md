@@ -3,7 +3,7 @@
 The three remaining workspace roadmap cards now have working administration routes:
 
 - `/admin/orders`: search and paginate orders, create multi-SKU orders for an active customer and stock location, view immutable order snapshots/history, record received payments/refunds, fulfill or cancel pending orders.
-- `/admin/pos`: staff point of sale for walk-in purchases. Search by product, SKU or barcode, choose a stock location, accept cash/GCash/card/bank transfer, calculate cash change, and record a completed sale.
+- `/admin/pos`: Transaction Center for walk-in purchases. Search by product, SKU or barcode, choose a stock location, accept cash/GCash/card/bank transfer, calculate cash change, and record a completed sale.
 - `/admin/customers`: create/edit contacts and deactivate/reactivate customers. Historical orders retain the contact snapshot; customer records are not hard-deleted.
 - `/admin/promotions`: create/edit/disable fixed PHP or percentage codes with Philippine local start/end times, a minimum merchandise subtotal, and a usage limit. One code per order; cancelled orders release usage. Existing orders keep their original discount.
 - `/admin/reports`: date-filtered fulfilled sales, pending deposits, cancelled counts, product costs, merchandise gross profit and daily CSV export. Dates are order-creation dates in Asia/Manila, inclusive of the selected end day. Gross profit excludes shipping and is omitted if any fulfilled line lacks a cost snapshot.
