@@ -25,6 +25,19 @@ Apply the migrations through `0016_pos_constraints.sql` to the intended database
 
 After migration, sign in as super admin, save store settings, add customers, and ensure active PHP variants have received stock. Create a small test order, record a real test payment reference, and fulfill it to verify the stock ledger. Use a separate unpaid test order to verify cancellation/release.
 
+## One-time sales cleanup
+
+This operation removes every POS and online order and line item, including cancelled orders. It releases active order reservations and promotion usage for open orders. It preserves physical stock, valuation, completed promotion redemptions, audit and inventory history, and private payment-proof files. Payments and refunds are handled separately.
+
+1. Verify the database name and direct compute hostname in the Neon Console against the production deployment. Set `HOD_SALES_RESET_DATABASE_URL` in the shell environment or ignored `.env.local` to its direct connection string. Run the read-only preview. Resolve orders listed under `ordersRequiringReview` before approving the final counts and fingerprint.
+2. Rehearse on an isolated Neon branch. For production, pause checkout, staff order writes, POS, payment-proof uploads, and expiry. Create a fresh, separate recovery branch from the target and verify its identity in Neon. Set `HOD_SALES_RESET_RECOVERY_URL` to that branch's direct connection string. The cleanup checks that both databases contain the approved order snapshot.
+3. Confirm the final production counts and fingerprint before running `apply`. Run `preview` again, verify zero orders and line items in the database and zero sales in Admin Reports, then reopen sales. After a connection failure during `apply`, check the live counts before retrying.
+
+```sh
+node --env-file-if-exists=.env.local --import tsx scripts/delete-sales-transactions.ts preview HOST DATABASE
+node --env-file-if-exists=.env.local --import tsx scripts/delete-sales-transactions.ts apply HOST DATABASE APPROVED_FINGERPRINT RECOVERY_HOST
+```
+
 ## Validation
 
 `npm run commerce:test` uses disposable PGlite databases, applies the entire migration chain, and covers input validation, role policy, idempotency/payload mismatch, price/contact snapshots, atomic rollback on insufficient stock, payment/refund/fulfillment/cancellation transitions, promotion usage/expiry, archived-SKU reservation cleanup, fulfilled-only reporting, append-only audit and stale-session revalidation. No live database is used. Existing auth, database, migration, inventory and catalog suites remain required alongside typecheck, lint and build. On constrained machines run Node tests with `--test-concurrency=1` to avoid multiple PostgreSQL WASM instances exhausting memory.
