@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <rect width="64" height="64" rx="12" fill="#fffeea" />
+  <path d="M8 8h48v48H8z" fill="none" stroke="#357423" stroke-width="2" />
+  <text x="32" y="43" text-anchor="middle" fill="#357423" font-family="Georgia, 'Times New Roman', serif" font-size="34" font-weight="700" letter-spacing="-3">HD</text>
+  <circle cx="51" cy="13" r="4" fill="#7ed956" />
+</svg>
