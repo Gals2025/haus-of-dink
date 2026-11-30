@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { sql,eq } from "drizzle-orm";
 import { catalogFixture } from "./catalog-fixture";
-import { configureInventoryQuery } from "../src/server/inventory/modes";
+import { configureInventoryQuery, inventoryModeRowsQuery, inventoryModeSaveMessage, type ModeRow } from "../src/server/inventory/modes";
 import { shopQuery,guestWrite } from "../src/server/commerce/guest";
 import { mainLocationId } from "../src/server/inventory/contracts";
 
@@ -26,8 +26,17 @@ test("mixed inventory modes preserve counted stock and support availability-only
   const items=await f.db.select().from(f.schema.orderItems).where(eq(f.schema.orderItems.orderId,id));
   assert.equal(items.find(i=>i.variantId===b.id)?.reservationId,null);
   assert.ok(items.find(i=>i.variantId===a.id)?.reservationId);
-  await assert.rejects(configure(b.id,"counted",true,{[mainLocationId]:10}),because("Finish or cancel"));
+  const modeRows=async()=>(await f.db.execute<ModeRow>(inventoryModeRowsQuery(identity,"",1))).rows;
+  assert.equal((await modeRows()).find(row=>row.id===b.id)?.hasOpenOrdersOrReservations,true,
+    "an open availability-only order blocks the mode change even without a reservation");
+  await assert.rejects(f.db.transaction(async tx=>{
+    await tx.execute(configureInventoryQuery(identity,{variantId:a.id,available:false,counts:{}}));
+    await tx.execute(configureInventoryQuery(identity,{variantId:b.id,mode:"counted",counts:{[mainLocationId]:10}}));
+  }),error=>/A selected SKU has an open order or reservation/.test(inventoryModeSaveMessage(error)));
+  assert.equal((await f.db.select().from(f.schema.productVariants).where(eq(f.schema.productVariants.id,a.id)))[0]?.salesEnabled,true,
+    "a blocked SKU rolls back earlier selections");
   await execute({action:"order.cancel",id});
+  assert.equal((await modeRows()).find(row=>row.id===b.id)?.hasOpenOrdersOrReservations,false);
   assert.equal((await f.db.select().from(f.schema.inventoryBalances).where(eq(f.schema.inventoryBalances.variantId,a.id)))[0]?.reserved,0);
   assert.equal((await f.db.select().from(f.schema.inventoryBalances).where(eq(f.schema.inventoryBalances.variantId,b.id))).length,0);
   const second=await execute(orderInput); const secondId=String(second.rows[0]?.id);
@@ -56,7 +65,7 @@ test("mixed inventory modes preserve counted stock and support availability-only
   await f.db.execute(guestWrite(manualReq,guest,"modes-manual-cancel"));
   await execute({action:"order.cancel",id:manualReq});
   assert.equal((await f.db.select().from(f.schema.productVariants).where(eq(f.schema.productVariants.id,b.id)))[0]?.salesEnabled,true);
-  await assert.rejects(configure(b.id,"counted"),because("physical stock count"));
+  await assert.rejects(configure(b.id,"counted"),error=>/Enter a physical count at every location/.test(inventoryModeSaveMessage(error)));
   await configure(b.id,"counted",true,{[mainLocationId]:0});
   assert.equal((await f.db.select().from(f.schema.productVariants).where(eq(f.schema.productVariants.id,b.id)))[0]?.inventoryMode,"counted");
   await stock(b.id,"PURCHASE",3);
@@ -74,8 +83,12 @@ test("mixed inventory modes preserve counted stock and support availability-only
   await f.db.insert(f.schema.inventoryLocations).values({id:secondLocation,name:"Second location"});
   await configure(b.id,"availability_only");
   await assert.rejects(configure(b.id,"counted",true,{[mainLocationId]:0}),because("every location"));
-  await configure(b.id,"counted",true,{[mainLocationId]:0,[secondLocation]:0});
+  await f.db.transaction(async tx=>{
+    await tx.execute(configureInventoryQuery(identity,{variantId:b.id,mode:"counted",counts:{[mainLocationId]:0,[secondLocation]:0}}));
+    await tx.execute(configureInventoryQuery(identity,{variantId:created[0]!.id,mode:"counted",counts:{[mainLocationId]:3,[secondLocation]:0}}));
+  });
   assert.equal((await f.db.select().from(f.schema.inventoryBalances).where(eq(f.schema.inventoryBalances.variantId,b.id)))[0]?.onHand,0);
+  assert.equal((await f.db.select().from(f.schema.inventoryBalances).where(eq(f.schema.inventoryBalances.variantId,created[0]!.id)))[0]?.onHand,3);
   await assert.rejects(f.db.transaction(async tx=>{
     await tx.execute(configureInventoryQuery(identity,{variantId:a.id,available:false,counts:{}}));
     await tx.execute(configureInventoryQuery(identity,{variantId:crypto.randomUUID(),available:false,counts:{}}));
