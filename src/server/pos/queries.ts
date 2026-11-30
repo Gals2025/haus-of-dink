@@ -6,7 +6,9 @@ import { catalogActor } from "../catalog/queries";
 export function posProductsQuery(identity: AuthSession) {
   return sql`with actor as materialized (${catalogActor(identity, "pos:sell")})
       select v.id, p.name, v.sku, v.barcode, v.price, br.id as "brandId", br.name as "brandName", c.id as "categoryId", c.name as "categoryName", v.inventory_mode as "inventoryMode", image.blob_url as "imageUrl", image.alt_text as "imageAlt",
-        coalesce(jsonb_object_agg(l.id::text, case when not v.sales_enabled then 0 when v.inventory_mode='availability_only' then 10000 else coalesce(b.on_hand-b.reserved,0) end) filter (where l.id is not null), '{}'::jsonb) as stock
+        coalesce(jsonb_object_agg(l.id::text, case when not v.sales_enabled then 0 when v.inventory_mode='availability_only' then 10000 else coalesce(b.on_hand-b.reserved,0) end) filter (where l.id is not null), '{}'::jsonb) as stock,
+        coalesce(jsonb_object_agg(l.id::text,(sale_price_tiers(v.id,l.id,1)->0->>'unitPrice')::integer)
+          filter (where l.id is not null),'{}'::jsonb) as "branchPrices"
       from product_variants v join products p on p.id=v.product_id
       join brands br on br.id=p.brand_id join categories c on c.id=p.category_id
       left join lateral (

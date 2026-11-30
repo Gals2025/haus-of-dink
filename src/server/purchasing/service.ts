@@ -28,7 +28,7 @@ export function purchasingOptionsQuery(identity:AuthSession) {
  select jsonb_build_object(
  'suppliers',coalesce((select jsonb_agg(s order by s.name) from suppliers s),'[]'),
  'locations',coalesce((select jsonb_agg(l order by l.name) from inventory_locations l),'[]'),
- 'variants',coalesce((select jsonb_agg(x order by x.name,x.sku) from (select v.product_id as "productId",v.id,p.name,v.sku,v.inventory_mode as "inventoryMode" from product_variants v join products p on p.id=v.product_id where v.status='active' and p.status<>'archived' and v.currency='PHP') x),'[]'),
+ 'variants',coalesce((select jsonb_agg(x order by x.name,x.sku) from (select v.product_id as "productId",v.id,p.name,v.sku,v.price,v.inventory_mode as "inventoryMode" from product_variants v join products p on p.id=v.product_id where v.status='active' and p.status<>'archived' and v.currency='PHP') x),'[]'),
  'costs',coalesce((select jsonb_agg(x) from (select si.supplier_id as "supplierId",si.variant_id as "variantId",si.purchase_code as "purchaseCode",
  si.default_cost as "defaultCost" from supplier_items si) x),'[]')) as data where exists(select 1 from actor)`;
 }
@@ -56,7 +56,7 @@ export function receivingBranchQuery(identity: AuthSession, locationId: string) 
   batches as (
     select r.id, s.name as supplier, r.delivery_date::text as "deliveryDate", r.reference, r.created_at,
       sum(l.unit_cost::bigint * l.quantity)::text as total,
-      jsonb_agg(jsonb_build_object('name',p.name,'sku',v.sku,'quantity',l.quantity,'unitCost',l.unit_cost,'counted',l.counted)
+      jsonb_agg(jsonb_build_object('name',p.name,'sku',v.sku,'quantity',l.quantity,'unitCost',l.unit_cost,'unitSalePrice',l.unit_sale_price,'counted',l.counted)
         order by p.name, v.sku) as lines
     from (select * from branch_receipts order by created_at desc, id desc limit 100) r
     join suppliers s on s.id = r.supplier_id join stock_receipt_lines l on l.receipt_id = r.id

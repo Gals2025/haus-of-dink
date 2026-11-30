@@ -8,7 +8,7 @@ export const receiptInput = z.strictObject({
  locationId: z.uuid(),
  deliveryDate: z.iso.date(),
  reference: z.string().trim().max(200),
- lines: z.array(z.strictObject({ variantId: z.uuid(), quantity: z.number().int().min(1).max(1000000), unitCost: cost }))
+ lines: z.array(z.strictObject({ variantId: z.uuid(), quantity: z.number().int().min(1).max(1000000), unitCost: cost, unitSalePrice: cost.optional() }))
   .min(1).max(100)
   .refine(rows => new Set(rows.map(row => row.variantId)).size === rows.length, "Use one line per SKU")
   .refine(rows => rows.reduce((sum, row) => sum + BigInt(row.unitCost) * BigInt(row.quantity), BigInt(0)) <= BigInt(Number.MAX_SAFE_INTEGER), "Receipt total is too large"),
@@ -24,7 +24,7 @@ export const purchasingInput=z.discriminatedUnion("action",[
 export type PurchasingInput=z.infer<typeof purchasingInput>;
 export type PurchasingResult={ok:true;id:string}|{ok:false;error:string};
 export type PurchasingOptions={suppliers:{id:string;name:string;contact:string}[];locations:{id:string;name:string}[];
- variants:{productId:string;id:string;name:string;sku:string;inventoryMode:string}[];
+ variants:{productId:string;id:string;name:string;sku:string;price:number;inventoryMode:string}[];
  costs:{supplierId:string;variantId:string;defaultCost:number|null;purchaseCode:string}[]};
 
 export type ReceivingBranch = {
@@ -36,7 +36,7 @@ export type ReceivingBranch = {
   deliveryDate: string;
   reference: string;
   total: string;
-  lines: { name: string; sku: string; quantity: number; unitCost: number; counted: number }[];
+  lines: { name: string; sku: string; quantity: number; unitCost: number; unitSalePrice: number | null; counted: number }[];
  }[];
 };
 

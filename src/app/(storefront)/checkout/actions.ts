@@ -1,29 +1,46 @@
 "use server";
-import { createHash } from "node:crypto";
-import { headers } from "next/headers";
-import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { getDb } from "@/server/db";
 import { managementLock } from "@/server/admin/queries";
-import { guestInput, type CheckoutResult } from "@/server/commerce/guest-contracts";
-import { guestWrite } from "@/server/commerce/guest";
+import { guestReservationInput, type CheckoutResult, type GuestOrderSummary } from "@/server/commerce/guest-contracts";
+import { getGuestOrderSummary, guestWrite } from "@/server/commerce/guest";
+import { checkoutSession, guestRateKey } from "@/server/commerce/guest-session";
+import { expireCheckoutHolds, getGuestSaleQuote, quoteRejected } from "@/server/commerce/pricing";
+
+export async function quoteGuestOrder(input: unknown) {
+  const result = await getGuestSaleQuote(input, await guestRateKey("checkout-quote"));
+  if (result.ok) await checkoutSession(true);
+  return result;
+}
+
 export async function placeGuestOrder(request: unknown, input: unknown): Promise<CheckoutResult> {
-  const parsed = guestInput.safeParse(input);
-  if (!z.uuid().safeParse(request).success || !parsed.success) return { ok: false, error: "Check your contact details, fulfillment choice, proof of payment, and selected items." };
+  const parsed = guestReservationInput.safeParse(input);
+  const id = z.uuid().safeParse(request);
+  if (!id.success || !parsed.success) return { ok: false, error: "Check your contact details, fulfillment choice, and selected items." };
+
   try {
-    const h = await headers();
-    // Vercel supplies this header; outside Vercel use a shared limit rather than trusting arbitrary forwarded IPs.
-    const source = process.env.VERCEL ? h.get("x-vercel-forwarded-for") ?? "unknown" : "local";
-    const rateKey = `guest:${createHash("sha256").update(source).digest("hex")}`;
+    const requiresPayment = parsed.data.fulfillment === "delivery" || parsed.data.pickupPayment === "online";
+    const checkoutHash = requiresPayment ? await checkoutSession() : undefined;
+    if (requiresPayment && !checkoutHash) {
+      return { ok: false, priceChanged: true, error: "Your checkout session expired. Review the total again." };
+    }
+    const rateKey = await guestRateKey("guest");
     const db = getDb();
-    const [, result] = await db.batch([db.execute(managementLock), db.execute<{ id: string }>(guestWrite(request as string, parsed.data, rateKey))]);
-    const id = result.rows[0]?.id;
-    if (!id) return { ok: false, error: "Too many checkout attempts. Try again in 10 minutes." };
-    // No public order lookup: only this matching, successful submission receives its total.
-    const order = (await db.execute<{ total: number }>(sql`select total from orders where id=${id}::uuid`)).rows[0];
+    const [,,result] = await db.batch([db.execute(managementLock), db.execute(expireCheckoutHolds),
+      db.execute<{ id: string }>(guestWrite(id.data, parsed.data, rateKey, checkoutHash))]);
+    if (!result.rows[0]?.id) return { ok: false, error: "Too many checkout attempts. Try again in 10 minutes." };
+    const order = await getGuestOrderSummary(id.data, checkoutHash);
     if (!order) throw Error("Missing order");
-    return { ok: true, id, total: order.total };
-  } catch {
-    return { ok: false, error: "Unable to place your order. Check available stock and promotion code, or try again later. Contact the store if you have already placed three orders this hour." };
+    return { ok: true, order };
+  } catch (error) {
+    if (quoteRejected(error)) return { ok: false, priceChanged: true, error: "Price, stock, or promotion changed. Review the new total." };
+    return { ok: false, error: "Unable to place your order. Check stock and your promotion code, or try again later." };
   }
+}
+
+export async function resumeGuestOrder(request: unknown): Promise<GuestOrderSummary | null> {
+  const id = z.uuid().safeParse(request);
+  const checkoutHash = await checkoutSession();
+  if (!id.success || !checkoutHash) return null;
+  return getGuestOrderSummary(id.data, checkoutHash);
 }

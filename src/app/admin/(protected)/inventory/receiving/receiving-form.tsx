@@ -2,7 +2,7 @@
 
 import { useRef, useState, useTransition } from "react";
 import Link from "next/link";
-import { parseCsv } from "@/lib/data-transfer/csv";
+import { parseReceiptImport, receiptCsvTemplate, receiptQuantity } from "@/server/purchasing/receipt-import";
 import { phpCents, receiptInput, receivingUnitCost, type PurchasingOptions, type ReceiptInput, type ReceivingBranch } from "@/server/purchasing/contracts";
 import type { ProductOptions } from "@/server/catalog/service";
 import { ProductForm } from "../../products/product-form";
@@ -10,21 +10,15 @@ import { SupplierCreator } from "../../products/supplier-creator";
 import { loadReceivingBranch, refreshPurchaseOptions, savePurchase } from "./actions";
 
 const control = "mt-1 w-full rounded-md border bg-background p-2";
-const template = "data:text/csv;charset=utf-8,sku%2Cquantity%2Cunit_cost_php%0A";
 const centavosPerPeso = BigInt(100);
-type Line = { key: string; variantId: string; quantity: string; cost: string | null };
+type Line = { key: string; variantId: string; quantity: string; cost: string | null; salePrice: string | null };
 
 function newLine(variantId = ""): Line {
-  return { key: crypto.randomUUID(), variantId, quantity: "1", cost: null };
+  return { key: crypto.randomUUID(), variantId, quantity: "1", cost: null, salePrice: null };
 }
 
 function manilaDate() {
   return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Manila", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
-}
-
-function quantityValue(value: string) {
-  const quantity = Number(value);
-  return /^\d+$/.test(value) && quantity >= 1 && quantity <= 1000000 ? quantity : NaN;
 }
 
 function formatPhp(cents: bigint | number | string) {
@@ -64,7 +58,10 @@ export function ReceivingForm({ options, productOptions, initialVariant = "", in
   const draft = lines.map(line => {
     const suggested = line.cost === null ? receivingUnitCost(currentBranch, data.costs, supplier, line.variantId) : null;
     const cost = line.cost ?? (suggested === null ? "" : (suggested / 100).toFixed(2));
-    return { ...line, cost, quantityValue: quantityValue(line.quantity), unitCost: phpCents(cost) };
+    const variant = variants.get(line.variantId);
+    const counted = variant?.inventoryMode === "counted";
+    const salePrice = counted ? line.salePrice ?? (variant.price / 100).toFixed(2) : "";
+    return { ...line, cost, salePrice, counted, unitSalePrice: phpCents(salePrice), quantityValue: receiptQuantity(line.quantity), unitCost: phpCents(cost) };
   });
   const total = draft.reduce((sum, line) => {
     return line.unitCost === null || Number.isNaN(line.quantityValue)
@@ -114,22 +111,8 @@ export function ReceivingForm({ options, productOptions, initialVariant = "", in
       const text = /\.xlsx?$/i.test(file.name)
         ? (await import("@/lib/data-transfer/spreadsheet")).spreadsheetToCsv(await file.arrayBuffer())
         : await file.text();
-      const rows = parseCsv(text);
-      const header = rows.shift()?.map(value => value.replace(/^\uFEFF/, "").trim().toLowerCase());
-      if (header?.join(",") !== "sku,quantity,unit_cost_php") throw new Error("Use the sku, quantity, and unit_cost_php headers.");
-      const imported = rows.filter(row => row.some(Boolean)).map((row, index) => {
-        const variant = data.variants.find(item => item.sku.toLowerCase() === row[0]?.trim().toLowerCase());
-        const quantity = (row[1] ?? "").trim();
-        const cost = (row[2] ?? "").replaceAll(",", "").trim();
-        if (row.length !== 3 || !variant || Number.isNaN(quantityValue(quantity)) || phpCents(cost) === null) {
-          throw new Error(`Row ${index + 2} needs an existing SKU, a whole quantity from 1 to 1,000,000, and a PHP unit cost.`);
-        }
-        return { ...newLine(variant.id), quantity, cost };
-      });
-      if (!imported.length || imported.length > 100 || new Set(imported.map(line => line.variantId)).size !== imported.length) {
-        throw new Error("Use 1–100 unique SKUs.");
-      }
-      setLines(imported);
+      const imported = parseReceiptImport(text, data.variants);
+      setLines(imported.map(line => ({ ...line, key: crypto.randomUUID() })));
       setMessage("Imported lines are ready for review.");
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "Could not read the file.");
@@ -139,9 +122,15 @@ export function ReceivingForm({ options, productOptions, initialVariant = "", in
   }
 
   function reviewBatch() {
+    if (draft.some(line => line.counted && line.unitSalePrice === null)) {
+      setMessage("Enter a PHP unit sale price with up to two decimals for every counted SKU.");
+      return;
+    }
     const parsed = receiptInput.safeParse({
       action: "receipt.post", supplierId: supplier, locationId: location, deliveryDate: date, reference,
-      lines: draft.map(line => ({ variantId: line.variantId, quantity: line.quantityValue, unitCost: line.unitCost })),
+      lines: draft.map(line => ({ variantId: line.variantId, quantity: line.quantityValue, unitCost: line.unitCost,
+        ...(line.counted ? { unitSalePrice: line.unitSalePrice } : {}),
+      })),
     });
     if (!parsed.success) {
       const detail = parsed.error.issues.find(issue => issue.code === "custom");
@@ -205,7 +194,7 @@ export function ReceivingForm({ options, productOptions, initialVariant = "", in
         {productOptions && <button type="button" className="underline" onClick={() => setQuick(!quick)}>
           {quick ? "Close new product" : "Quick add product"}
         </button>}
-        <a download="supplier-receipt-template.csv" href={template} className="underline">Download receipt template</a>
+        <a download="supplier-receipt-template.csv" href={receiptCsvTemplate} className="underline">Download receipt template</a>
         <label className="underline">Import CSV / XLS / XLSX
           <input className="block" type="file" accept=".csv,.xls,.xlsx" onChange={event => {
             const file = event.target.files?.[0];
@@ -214,9 +203,9 @@ export function ReceivingForm({ options, productOptions, initialVariant = "", in
           }}/>
         </label>
       </div>
-      {draft.map((line, index) => <div key={line.key} className="grid items-end gap-3 rounded border p-3 sm:grid-cols-[2fr_1fr_1fr_auto]">
+      {draft.map((line, index) => <div key={line.key} className="grid items-end gap-3 rounded border p-3 sm:grid-cols-2 xl:grid-cols-[2fr_1fr_1fr_1fr_auto]">
         <label>Product {index + 1}<select className={control} value={line.variantId}
-          onChange={event => editLine(line.key, { variantId: event.target.value, cost: null })}>
+          onChange={event => editLine(line.key, { variantId: event.target.value, cost: null, salePrice: null })}>
           <option value="">Choose product / SKU</option>
           {data.variants.map(item => <option key={item.id} value={item.id}>
             {item.name} · {item.sku}{item.inventoryMode === "availability_only" ? " (not counted)" : ""}
@@ -226,6 +215,9 @@ export function ReceivingForm({ options, productOptions, initialVariant = "", in
           onChange={event => editLine(line.key, { quantity: event.target.value })}/></label>
         <label>Unit purchase cost (PHP)<input inputMode="decimal" className={control} value={line.cost}
           onChange={event => editLine(line.key, { cost: event.target.value })}/></label>
+        <label>Unit sale price (PHP)<input inputMode="decimal" className={control} value={line.salePrice}
+          disabled={!line.counted} placeholder={line.variantId ? "Counted stock only" : ""}
+          onChange={event => editLine(line.key, { salePrice: event.target.value })}/></label>
         <button type="button" disabled={lines.length === 1} className="p-2 underline disabled:opacity-50" onClick={() => {
           setLines(old => old.filter(item => item.key !== line.key));
           setReview(null);
@@ -235,18 +227,19 @@ export function ReceivingForm({ options, productOptions, initialVariant = "", in
         setLines(old => [...old, newLine()]);
         setReview(null);
       }}>Add another product</button>
-      <p className="text-xl">Batch total {formatPhp(total)}</p>
+      <p className="text-xl">Purchase total {formatPhp(total)}</p>
       <button type="button" disabled={branchLoading} className="rounded border px-4 py-2 disabled:opacity-50" onClick={reviewBatch}>Review batch</button>
       {review && <section className="space-y-3 rounded border p-4" aria-label="Batch review">
         <h2 className="text-xl">Review batch</h2>
         <p>{supplierName} · {branchName} · {review.deliveryDate}{review.reference ? ` · ${review.reference}` : ""}</p>
         <ul className="space-y-1 text-sm">{review.lines.map(line => {
           const variant = variants.get(line.variantId);
-          return <li key={line.variantId}>{variant?.name} ({variant?.sku}) · {line.quantity} × {formatPhp(line.unitCost)}
+          return <li key={line.variantId}>{variant?.name} ({variant?.sku}) · {line.quantity} × {formatPhp(line.unitCost)} cost
+            {line.unitSalePrice !== undefined && ` · ${formatPhp(line.unitSalePrice)} sale price each`}
             {variant?.inventoryMode === "availability_only" ? " · purchase only" : ""}
           </li>;
         })}</ul>
-        <p className="font-medium">Total {formatPhp(total)}</p>
+        <p className="font-medium">Purchase total {formatPhp(total)}</p>
         <p className="text-sm">Confirmation posts all lines together. Posted batches are permanent.</p>
         <button type="button" className="rounded bg-primary px-4 py-3 text-primary-foreground" onClick={postBatch}>Confirm receipt</button>
       </section>}
@@ -260,13 +253,13 @@ export function ReceivingForm({ options, productOptions, initialVariant = "", in
         if (variant) {
           setLines(old => {
             const empty = old.find(line => !line.variantId);
-            if (empty) return old.map(line => line.key === empty.key ? { ...line, variantId: variant.id, cost: null } : line);
+            if (empty) return old.map(line => line.key === empty.key ? { ...line, variantId: variant.id, cost: null, salePrice: null } : line);
             return old.length < 100 ? [...old, newLine(variant.id)] : old;
           });
         }
         setQuick(false);
         setReview(null);
-        setMessage(warning ?? "Product created. Check quantity and actual cost before posting.");
+        setMessage(warning ?? "Product created. Review quantity, cost, and sale price before posting.");
       }}/>
     </fieldset>}
     {message && <p role="status" className="rounded border p-3">{message}</p>}
@@ -291,7 +284,9 @@ export function ReceivingForm({ options, productOptions, initialVariant = "", in
           <summary>{batch.deliveryDate} · {batch.supplier} · {formatPhp(batch.total)}{batch.reference ? ` · ${batch.reference}` : ""}</summary>
           <p className="mt-2 break-all text-xs">Receipt {batch.id}</p>
           <ul className="space-y-1 pt-2 text-sm">{batch.lines.map(line => <li key={line.sku}>
-            {line.name} ({line.sku}) · {line.quantity} × {formatPhp(line.unitCost)}{line.counted ? "" : " · purchase only"}
+            {line.name} ({line.sku}) · {line.quantity} × {formatPhp(line.unitCost)} cost
+            {line.unitSalePrice !== null && ` · ${formatPhp(line.unitSalePrice)} sale price each`}
+            {line.counted ? "" : " · purchase only"}
           </li>)}</ul>
         </details>)}
       </> : <p>No batches posted at this branch.</p>)}

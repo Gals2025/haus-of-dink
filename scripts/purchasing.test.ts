@@ -3,11 +3,16 @@ import { test } from "node:test";
 import { sql,eq } from "drizzle-orm";
 import { catalogFixture } from "./catalog-fixture";
 import { createCommerce } from "../src/server/commerce/service";
+import { guestReservationInput } from "../src/server/commerce/guest-contracts";
+import { guestOrderSummaryQuery, guestWrite, shopQuery } from "../src/server/commerce/guest";
+import { posProductsQuery } from "../src/server/pos/queries";
+import type { SaleQuote } from "../src/server/commerce/pricing-contracts";
 import { createPurchasing,purchasingOptionsQuery,purchasingQuery,receivingBranchQuery } from "../src/server/purchasing/service";
 import { stockQuery } from "../src/server/inventory/queries";
 import { stockFilters } from "../src/server/inventory/contracts";
 import { phpCents,purchasingInput,receivingUnitCost,type PurchasingOptions,type ReceivingBranch } from "../src/server/purchasing/contracts";
 import { managementLock } from "../src/server/admin/queries";
+import { parseReceiptImport } from "../src/server/purchasing/receipt-import";
 import { mainLocationId } from "../src/server/inventory/contracts";
 
 test("supplier receipts, atomic product setup, weighted average and saved sale costs",async()=>{
@@ -167,3 +172,172 @@ test("receipt batches and suggested costs stay scoped to their branch and suppli
 });
 
 test("PHP costs are exact and do not accept fractional centavos",()=>{assert.equal(phpCents("165.90"),16590);assert.equal(phpCents("0"),0);assert.equal(phpCents("1.001"),null);assert.equal(phpCents("-1"),null);});
+
+test("receipt imports support legacy files and optional counted batch sale prices", () => {
+  const variants: PurchasingOptions["variants"] = [
+    { id: "counted", productId: "one", name: "Counted", sku: "SKU-1", price: 51000, inventoryMode: "counted" },
+    { id: "uncounted", productId: "two", name: "Uncounted", sku: "SKU-2", price: 42000, inventoryMode: "availability_only" },
+  ];
+  const legacy = "sku,quantity,unit_cost_php";
+  const current = `${legacy},unit_sale_price_php`;
+  assert.deepEqual(parseReceiptImport(`${legacy}\nsku-1,2,98.65`, variants), [
+    { variantId: "counted", quantity: "2", cost: "98.65", salePrice: null },
+  ]);
+  assert.deepEqual(parseReceiptImport(`${current}\nSKU-1,1,98.65,"1,250.50"\nSKU-2,1,100,`, variants), [
+    { variantId: "counted", quantity: "1", cost: "98.65", salePrice: "1250.50" },
+    { variantId: "uncounted", quantity: "1", cost: "100", salePrice: null },
+  ]);
+  assert.throws(() => parseReceiptImport(`${current}\nSKU-1,1,100,1.001`, variants), /valid PHP sale price/);
+  assert.throws(() => parseReceiptImport(`${current}\nSKU-2,1,100,120`, variants), /Only counted stock/);
+});
+
+test("priced receipts sell FIFO in POS, staff orders and guest holds", async () => {
+  const f = await catalogFixture();
+  const { db, schema } = f;
+  try {
+    const admin = await f.signIn();
+    const variant = f.data.variants[0]!;
+    const [secondBranch] = await db.insert(schema.inventoryLocations).values({ name: "Price test branch" }).returning();
+    assert.ok(secondBranch);
+    const rows = async <T extends Record<string, unknown>>(query: ReturnType<typeof sql>) => (await db.execute<T>(query)).rows;
+    const purchase = async (input: unknown, request = crypto.randomUUID()) => {
+      return (await rows<{ id: string }>(purchasingQuery(admin, request, purchasingInput.parse(input))))[0]?.id;
+    };
+    const supplierId = await purchase({ action: "supplier.create", name: "Price test supplier" });
+    const receive = (quantity: number, unitSalePrice: number, locationId = mainLocationId, variantId = variant.id) => ({
+      action: "receipt.post", supplierId, locationId, deliveryDate: "2026-11-30", reference: "Price test",
+      lines: [{ variantId, quantity, unitCost: 60000, unitSalePrice }],
+    });
+    const seed = async () => {
+      await purchase(receive(2, 100000));
+      await purchase(receive(1, 120000));
+    };
+    const items = [{ variantId: variant.id, quantity: 3 }];
+    const expected = [{ quantity: 2, unitPrice: 100000 }, { quantity: 1, unitPrice: 120000 }];
+    const quote = async (channel: string, locationId: string | null = mainLocationId, promotion = "") => {
+      const [result] = await rows<{ quote: Omit<SaleQuote, "key">; key: string }>(sql`
+        select q as quote,sale_quote_key(q) as key from calculate_sale_quote(
+          ${JSON.stringify(items)}::jsonb,${locationId}::uuid,${channel},${promotion}) q`);
+      assert.ok(result);
+      assert.deepEqual(result.quote.lines[0]?.tiers, expected);
+      assert.equal(result.quote.subtotal, 320000);
+      return result;
+    };
+    const saleRow = async (id: string) => (await db.select().from(schema.orderItems).where(eq(schema.orderItems.orderId, id)))[0];
+    const stock = async () => (await rows<{ on_hand: number; reserved: number }>(sql`select on_hand,reserved from inventory_balances where variant_id=${variant.id}::uuid and location_id=${mainLocationId}::uuid`))[0];
+
+    await seed();
+    await purchase(receive(3, 150000, secondBranch.id));
+    const [branchQuote] = await rows<{ quote: SaleQuote }>(sql`
+      select calculate_sale_quote(${JSON.stringify(items)}::jsonb,${secondBranch.id}::uuid,'pos','') as quote
+    `);
+    assert.equal(branchQuote?.quote.total, 450000);
+    const options = (await rows<{ stock: Record<string, number>; branchPrices: Record<string, number>; id: string }>(posProductsQuery(admin))).find(row => row.id === variant.id);
+    assert.equal(options?.branchPrices[mainLocationId], 100000);
+    assert.equal(options?.branchPrices[secondBranch.id], 150000);
+    const shop = (await rows(shopQuery)).find(row => row.id === variant.id);
+    assert.equal(shop?.price, 100000);
+    assert.equal(shop?.maxPrice, 150000);
+    assert.equal((await rows<{ data: ReceivingBranch }>(receivingBranchQuery(admin, mainLocationId)))[0]?.data.batches[0]?.lines[0]?.unitSalePrice, 120000);
+    await assert.rejects(db.update(schema.productVariants).set({ inventoryMode: "availability_only" }).where(eq(schema.productVariants.id, variant.id)));
+    const [uncounted] = await db.insert(schema.productVariants).values({
+      productId: variant.productId, sku: "UNCOUNTED-PRICE", price: 100, inventoryMode: "availability_only",
+    }).returning();
+    assert.ok(uncounted);
+    await assert.rejects(purchase(receive(1, 200, mainLocationId, uncounted.id)));
+    const receiptRequest = crypto.randomUUID();
+    const repeated = receive(1, 155000, secondBranch.id);
+    assert.equal(await purchase(repeated, receiptRequest), receiptRequest);
+    assert.equal(await purchase(repeated, receiptRequest), receiptRequest);
+    await assert.rejects(purchase(receive(1, 149999, secondBranch.id), receiptRequest));
+
+    const posQuote = await quote("pos");
+    const requestId = crypto.randomUUID();
+    const pos = { action: "pos.sale", requestId, locationId: mainLocationId, customerName: "",
+      paymentMethod: "cash", amountTendered: 350000, items, quoteKey: posQuote.key };
+    const executePos = (input: typeof pos) => rows<{ id: string }>(sql`
+      select pos_execute(${admin.user.id},${input.requestId}::uuid,${JSON.stringify(input)}::jsonb) as id`);
+
+    const compete = await Promise.allSettled([executePos(pos), executePos({ ...pos, requestId: crypto.randomUUID() })]);
+    assert.equal(compete.filter(result => result.status === "fulfilled").length, 1);
+    assert.equal((await executePos(pos))[0]?.id, requestId);
+    assert.deepEqual((await saleRow(requestId))?.priceTiers, expected);
+    assert.equal((await saleRow(requestId))?.costTotal, 180000);
+    assert.equal((await db.select().from(schema.orders).where(eq(schema.orders.id, requestId)))[0]?.changeDue, 30000);
+    assert.deepEqual(await stock(), { on_hand: 0, reserved: 0 });
+
+    await seed();
+    const commerce = createCommerce({ authorize: f.storage.authorize, write: async q => (await rows<{ id: string }>(q))[0]?.id });
+    const mutate = async (input: unknown) => {
+      const result = await commerce(crypto.randomUUID(), input);
+      assert.ok(result.ok, JSON.stringify(result));
+      return result.id;
+    };
+    const customerId = await mutate({ action: "customer.save", name: "Staff order buyer",
+      email: "staff-batch@example.test", phone: "09123456789", address: "Test address", active: true });
+    const staffQuote = await quote("admin");
+    const staffPayload = { action: "order.create", customerId, locationId: mainLocationId,
+      notes: "", promotionCode: "", items, quoteKey: staffQuote.key };
+    const pendingOrder = await mutate(staffPayload);
+    assert.deepEqual((await saleRow(pendingOrder))?.priceTiers, expected);
+    assert.deepEqual(await stock(), { on_hand: 3, reserved: 3 });
+    await mutate({ action: "order.cancel", id: pendingOrder });
+    const movement = async (type: string, reverse: string | null = null) => (await rows<{ id: string }>(sql`
+      select inventory_apply(gen_random_uuid(),${variant.id}::uuid,${mainLocationId}::uuid,${type}::inventory_movement_type,
+        1,'Price lot test','',null,${admin.user.id},${reverse}::uuid) as id
+    `))[0]!.id;
+    const loss = await movement("LOST");
+    assert.equal((await commerce(crypto.randomUUID(), staffPayload)).ok, false);
+    await movement("ADJUSTMENT_IN", loss);
+    assert.equal((await quote("admin")).key, staffQuote.key);
+
+    await db.insert(schema.promotions).values({
+      code: "BATCH10", kind: "percent", amount: 10, usageLimit: 2,
+      startsAt: new Date(Date.now()-86400000), endsAt: new Date(Date.now()+86400000),
+    });
+    const guestQuote = await quote("delivery", null, "BATCH10");
+    assert.equal(guestQuote.quote.locationId, mainLocationId);
+    const guest = guestReservationInput.parse({ action: "order.guest", items, quoteKey: guestQuote.key,
+      fulfillment: "delivery", contact: { name: "Guest buyer", email: "", phone: "09111111111", address: "Delivery address" },
+      notes: "", promotionCode: "BATCH10" });
+    const checkoutHash = "a".repeat(64);
+    const submit = (id: string) => rows<{ id: string }>(guestWrite(id, guest, "guest:priced-batches", checkoutHash));
+    const attach = async (id: string, hash = checkoutHash, path = `payment-proofs/${crypto.randomUUID()}`) =>
+      (await rows<{ path: string | null }>(sql`select attach_guest_payment_proof(${id}::uuid,${hash},${path}) as path`))[0]?.path;
+    const summary = async (id: string, hash = checkoutHash) => (await rows(guestOrderSummaryQuery(id, hash)))[0];
+
+    const expiring = crypto.randomUUID();
+    assert.equal((await submit(expiring))[0]?.id, expiring);
+    assert.equal((await submit(expiring))[0]?.id, expiring);
+    assert.equal((await summary(expiring))?.status, "awaiting_payment_proof");
+    assert.equal((await summary(expiring))?.canUpload, true);
+    assert.equal((await summary(expiring))?.total, 288000);
+    assert.equal(await summary(expiring, "b".repeat(64)), undefined);
+    assert.equal(await attach(expiring, "b".repeat(64)), null);
+    assert.deepEqual(await stock(), { on_hand: 3, reserved: 3 });
+    await db.execute(sql`update orders set hold_expires_at=now()-interval '1 minute' where id=${expiring}::uuid`);
+    const expired = await Promise.all([attach(expiring), rows<{ expired: number }>(sql`select expire_pickup_orders() as expired`)]);
+    assert.equal(expired[0], null);
+    assert.equal(expired[1][0]?.expired, 1);
+    assert.equal((await summary(expiring))?.status, "cancelled");
+    assert.deepEqual(await stock(), { on_hand: 3, reserved: 0 });
+    assert.equal((await db.select().from(schema.promotions))[0]?.used, 0);
+
+    const complete = crypto.randomUUID();
+    assert.equal((await submit(complete))[0]?.id, complete);
+    const firstProof = await attach(complete);
+    assert.ok(firstProof);
+    assert.equal(await attach(complete), firstProof);
+    assert.equal((await summary(complete))?.proofReceived, true);
+    assert.equal((await summary(complete))?.status, "awaiting_confirmation");
+    assert.equal((await summary(complete))?.holdExpiresAt, null);
+    assert.deepEqual((await saleRow(complete))?.priceTiers, expected);
+    await mutate({ action: "order.confirm", id: complete });
+    await mutate({ action: "order.pay", id: complete, reference: "Payment verified" });
+    await mutate({ action: "order.fulfill", id: complete });
+    assert.deepEqual(await stock(), { on_hand: 0, reserved: 0 });
+    assert.deepEqual((await saleRow(complete))?.priceTiers, expected);
+    assert.equal((await saleRow(complete))?.costTotal, 180000);
+    assert.equal((await db.select().from(schema.inventoryBalances).where(eq(schema.inventoryBalances.locationId, secondBranch.id)))[0]?.onHand, 4);
+  } finally { await f.client.close(); }
+});

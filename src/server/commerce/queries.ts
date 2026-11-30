@@ -28,7 +28,7 @@ export function orderDetailQuery(identity: AuthSession, id: string) {
       select o.id,o.customer_snapshot->>'name' as customer,o.customer_snapshot as "customerSnapshot",o.channel,o.payment_method as "paymentMethod",o.amount_tendered as "amountTendered",o.change_due as "changeDue",o.status,o.payment_status as "paymentStatus",
       o.subtotal,o.discount,o.shipping_fee as "shippingFee",o.total,o.created_at::text as "createdAt",o.promotion_code as "promotionCode",o.payment_reference as "paymentReference",o.notes,l.name as location,
       o.fulfillment_method as "fulfillmentMethod",o.pickup_payment as "pickupPayment",o.payment_proof_path as "paymentProofPath",o.hold_expires_at::text as "holdExpiresAt",o.rejection_reason as "rejectionReason",
-      (select jsonb_agg(jsonb_build_object('sku',i.sku,'name',i.name,'quantity',i.quantity,'unitPrice',i.unit_price) order by i.sku) from order_items i where i.order_id=o.id) as items,
+      (select jsonb_agg(jsonb_build_object('sku',i.sku,'name',i.name,'quantity',i.quantity,'unitPrice',i.unit_price,'priceTiers',i.price_tiers) order by i.sku) from order_items i where i.order_id=o.id) as items,
       coalesce((select jsonb_agg(jsonb_build_object('action',a.action,'createdAt',a.created_at,'actor',coalesce(u.name,case when a.actor_id is null then 'Guest checkout' else 'Former account' end)) order by a.created_at,a.id)
         from commerce_audit a left join "user" u on u.id=a.actor_id where a.entity_id=o.id),'[]'::jsonb) as history
     from orders o join inventory_locations l on l.id=o.location_id where o.id=${id}::uuid and exists(select 1 from actor)`;
@@ -38,7 +38,10 @@ export function orderOptionsQuery(identity: AuthSession) {
     select exists(select 1 from actor) as authorized,
     coalesce((select jsonb_agg(jsonb_build_object('id',c.id,'name',c.name,'email',c.email) order by c.name,c.id) from customers c where c.active and exists(select 1 from actor)),'[]'::jsonb) as customers,
     coalesce((select jsonb_agg(jsonb_build_object('id',l.id,'name',l.name) order by l.name) from inventory_locations l where exists(select 1 from actor)),'[]'::jsonb) as locations,
-    coalesce((select jsonb_agg(jsonb_build_object('id',v.id,'name',p.name,'sku',v.sku,'price',v.price) order by p.name,v.sku) from product_variants v join products p on p.id=v.product_id where v.status='active' and p.status='active' and v.currency='PHP' and exists(select 1 from actor)),'[]'::jsonb) as variants`;
+    coalesce((select jsonb_agg(jsonb_build_object('id',v.id,'name',p.name,'sku',v.sku,'price',v.price,'branchPrices',coalesce((
+      select jsonb_object_agg(l.id, (sale_price_tiers(v.id,l.id,1)->0->>'unitPrice')::integer)
+      from inventory_locations l
+    ),'{}'::jsonb)) order by p.name,v.sku) from product_variants v join products p on p.id=v.product_id where v.status='active' and p.status='active' and v.currency='PHP' and exists(select 1 from actor)),'[]'::jsonb) as variants`;
 }
 export function reportQuery(identity: AuthSession, start: string, end: string) {
   // Dates are Manila calendar days; half-open bounds include every fractional second.

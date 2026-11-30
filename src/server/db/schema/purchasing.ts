@@ -21,9 +21,10 @@ export const stockReceipts = pgTable("stock_receipts", {
 export const stockReceiptLines = pgTable("stock_receipt_lines", {
  id: uuid("id").defaultRandom().primaryKey(), receiptId: uuid("receipt_id").notNull().references(()=>stockReceipts.id,{onDelete:"restrict"}),
  variantId: uuid("variant_id").notNull().references(()=>productVariants.id,{onDelete:"restrict"}),
- quantity: integer("quantity").notNull(), unitCost: integer("unit_cost").notNull(), counted: integer("counted").notNull(),
+ quantity: integer("quantity").notNull(), unitCost: integer("unit_cost").notNull(), unitSalePrice: integer("unit_sale_price"), counted: integer("counted").notNull(),
  movementRequestId: uuid("movement_request_id").defaultRandom().notNull().unique(),
-},t=>[uniqueIndex("receipt_variant_unique").on(t.receiptId,t.variantId),index("receipt_line_variant_idx").on(t.variantId,t.receiptId),check("receipt_line_valid",sql`${t.quantity} between 1 and 1000000 AND ${t.unitCost} >= 0 AND ${t.counted} IN (0,1)`)]);
+},t=>[uniqueIndex("receipt_variant_unique").on(t.receiptId,t.variantId),index("receipt_line_variant_idx").on(t.variantId,t.receiptId),check("receipt_line_valid",sql`${t.quantity} between 1 and 1000000 AND ${t.unitCost} >= 0 AND ${t.counted} IN (0,1)`),
+ check("receipt_sale_price_valid",sql`${t.unitSalePrice} IS NULL OR (${t.counted} = 1 AND ${t.unitSalePrice} >= 0)`)]);
 export const stockValuations = pgTable("stock_valuations", {
  id: uuid("id").primaryKey(), variantId: uuid("variant_id").notNull().references(()=>productVariants.id,{onDelete:"restrict"}),
  locationId: uuid("location_id").notNull().references(()=>inventoryLocations.id,{onDelete:"restrict"}),

@@ -90,3 +90,46 @@ test("reconciliation rejects the wrong database, schema drift and missing baseli
     });
   }
 });
+
+test("batch pricing upgrade keeps legacy order prices and assigns existing reservations to stock", async () => {
+  const client = new PGlite();
+  const location = "00000000-0000-4000-8000-000000000001";
+  const variant = crypto.randomUUID();
+  const customer = crypto.randomUUID();
+  const order = crypto.randomUUID();
+  try {
+    const files = readMigrationFiles({ migrationsFolder: folder });
+    const newest = files.at(-1);
+    assert.ok(newest);
+    for (const file of files.slice(0,-1)) {
+      for (const statement of file.sql) await client.exec(statement);
+    }
+    await client.exec(`
+      insert into brands (name,slug) values ('Batch upgrade brand','batch-upgrade-brand');
+      insert into categories (name,slug) values ('Batch upgrade category','batch-upgrade-category');
+      insert into products (name,slug,status,brand_id,category_id)
+        select 'Batch upgrade product','batch-upgrade-product','active',b.id,c.id
+        from brands b,categories c where b.slug='batch-upgrade-brand' and c.slug='batch-upgrade-category';
+      insert into product_variants (id,product_id,sku,price,inventory_mode)
+        select '${variant}',id,'BATCH-UPGRADE',450000,'counted' from products where slug='batch-upgrade-product';
+      insert into "user" (id,name,email,active,role) values ('upgrade-admin','Admin','upgrade@example.test',true,'admin');
+      insert into customers(id,name,email,phone,address) values ('${customer}','Buyer','buyer@example.test','09123456789','Test address');
+      select inventory_apply(gen_random_uuid(),'${variant}','${location}','OPENING_STOCK',5,'Opening test','',null,'upgrade-admin');
+      select commerce_execute('upgrade-admin','${order}',jsonb_build_object('action','order.create','customerId','${customer}',
+        'locationId','${location}','items',jsonb_build_array(jsonb_build_object('variantId','${variant}','quantity',2)),
+        'notes','','promotionCode',''));
+    `);
+    for (const statement of newest.sql) await client.exec(statement);
+    const result = await client.query(`select i.unit_price, i.price_tiers, a.remaining as held, l.remaining as on_hand
+      from order_items i join inventory_reservation_lots a on a.reservation_id=i.reservation_id
+      join inventory_price_lots l on l.id=a.lot_id where i.order_id=$1`, [order]);
+    assert.deepEqual(result.rows, [{ unit_price: 450000, price_tiers: null, held: 2, on_hand: 5 }]);
+    await client.query("update product_variants set price=500000 where id=$1", [variant]);
+    assert.deepEqual((await client.query("select sale_price_tiers($1,$2,3) as tiers", [variant,location])).rows,
+      [{ tiers: [{ quantity: 3, unitPrice: 500000 }] }]);
+    await client.query("select commerce_execute('upgrade-admin',$1,jsonb_build_object('action','order.cancel','id',$2::text))",
+      [crypto.randomUUID(), order]);
+    assert.deepEqual((await client.query("select sale_price_tiers($1,$2,5) as tiers", [variant,location])).rows,
+      [{ tiers: [{ quantity: 5, unitPrice: 500000 }] }]);
+  } finally { await client.close(); }
+});

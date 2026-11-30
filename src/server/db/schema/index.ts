@@ -8,3 +8,4 @@ export * from "./catalog-management-audit";
 export * from "./commerce";
 export * from "./featured";
 export * from "./purchasing";
+export * from "./batch-pricing";

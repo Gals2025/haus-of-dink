@@ -1,7 +1,9 @@
 import { z } from "zod";
+import { saleQuoteKey } from "../commerce/pricing-contracts";
 
 export const posSaleInput = z.strictObject({
   requestId: z.uuid(),
+  quoteKey: saleQuoteKey.optional(),
   locationId: z.uuid(),
   customerName: z.string().trim().max(160).default(""),
   paymentMethod: z.enum(["cash", "gcash", "card", "bank_transfer"]),
@@ -11,4 +13,4 @@ export const posSaleInput = z.strictObject({
 
 export type PosSaleInput = z.infer<typeof posSaleInput>;
 export type PosLocation = { id: string; name: string };
-export type PosProduct = { id: string; name: string; sku: string; barcode: string | null; price: number; imageUrl: string | null; imageAlt: string | null; brandId: string; brandName: string; categoryId: string; categoryName: string; inventoryMode?: string; stock: Record<string, number> };
+export type PosProduct = { id: string; name: string; sku: string; barcode: string | null; price: number; imageUrl: string | null; imageAlt: string | null; brandId: string; brandName: string; categoryId: string; categoryName: string; inventoryMode?: string; branchPrices?: Record<string, number | null>; stock: Record<string, number> };

@@ -14,7 +14,11 @@ export async function saveModes(_previous: Result, form: FormData): Promise<Resu
     await configureInventory(changes);
     revalidatePath("/admin/inventory"); revalidatePath("/admin/inventory/modes"); revalidatePath("/shop"); revalidatePath("/admin/pos");
     return {ok:true,message:`Updated ${ids.length} SKU(s).`};
-  } catch {
+  } catch (error) {
+    if (error instanceof Error && error.cause instanceof Error &&
+      error.cause.message === "Sell or adjust remaining priced batches before disabling stock counting") {
+      return {ok:false,message:error.cause.message};
+    }
     return {ok:false,message:"Unable to save. Select at least one SKU. Finish or cancel its open orders and reservations before changing mode, and enter physical counts at every location when enabling counting. No selected changes were applied."};
   }
 }
