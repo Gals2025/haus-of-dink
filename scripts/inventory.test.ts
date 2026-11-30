@@ -3,12 +3,13 @@ import { test } from "node:test";
 import { PGlite } from "@electric-sql/pglite";
 import { drizzle } from "drizzle-orm/pglite";
 import { migrate } from "drizzle-orm/pglite/migrator";
-import { eq, sql } from "drizzle-orm";
+import { readMigrationFiles } from "drizzle-orm/migrator";
+import { DrizzleQueryError, eq, sql, type SQL } from "drizzle-orm";
 import * as schema from "../src/server/db/schema";
 import { developmentCatalog as data } from "./seed-data";
-import { createInventory } from "../src/server/inventory/service";
+import { createInventory, readStockRows } from "../src/server/inventory/service";
 import { applyStockQuery, stockQuery, movementsQuery } from "../src/server/inventory/queries";
-import { stockChange, stockFilters, mainLocationId, type StockChange } from "../src/server/inventory/contracts";
+import { stockChange, stockFilters, mainLocationId, type StockChange, type StockRow } from "../src/server/inventory/contracts";
 import { createAuthorization, currentStaffSessionConditions, type AuthSession } from "../src/server/auth/authorize";
 import { managementLock } from "../src/server/admin/queries";
 
@@ -142,4 +143,52 @@ test("inventory ledger, reservations, integrity and current authorization", asyn
       await assert.rejects(db.update(schema.inventoryBalances).set({ onHand: -1 }));
     });
   } finally { await client.close(); }
+});
+
+test("grouped inventory stays readable before supplier costing is installed", async () => {
+  const client = new PGlite();
+  const db = drizzle(client, { schema });
+  const migrations = readMigrationFiles({ migrationsFolder: "./src/server/db/migrations" });
+  const valuationIndex = migrations.findIndex(({ folderMillis }) => folderMillis === 1794577153178);
+  assert.ok(valuationIndex > 0);
+
+  try {
+    for (const migration of migrations.slice(0, valuationIndex)) await client.exec(migration.sql.join("\n"));
+    await db.insert(schema.brands).values(data.brands);
+    await db.insert(schema.categories).values(data.categories);
+    await db.insert(schema.products).values(data.products);
+    await db.insert(schema.productVariants).values(data.variants);
+    const variant = data.variants[0]!;
+    assert.ok(variant.cost);
+    await db.execute(sql`insert into inventory_balances (variant_id, location_id, on_hand, reserved)
+      values (${variant.id}::uuid, ${mainLocationId}::uuid, 3, 1)`);
+
+    const [user] = await db.insert(schema.user).values({ id: "stock-reader", email: "reader@example.test", name: "Stock reader", active: true, role: "staff" }).returning();
+    const [session] = await db.insert(schema.session).values({ id: "stock-session", userId: "stock-reader", token: crypto.randomUUID(), expiresAt: new Date(Date.now() + 3600000) }).returning();
+    assert.ok(user && session);
+    const identity = { user, session };
+    const filters = stockFilters.parse({ search: variant.sku });
+    const read = async (query: SQL) => (await db.execute<StockRow>(query)).rows;
+
+    const before = await readStockRows(read, identity, filters, true);
+    assert.equal(before.valuationAvailable, false);
+    assert.equal(before.rows.length, 1);
+    const { onHand, reserved, available, stockValue } = before.rows[0]!;
+    assert.deepEqual({ onHand, reserved, available, stockValue }, { onHand: 3, reserved: 1, available: 2, stockValue: null });
+
+    await client.exec(migrations[valuationIndex]!.sql.join("\n"));
+    const after = await readStockRows(read, identity, filters, true);
+    assert.equal(after.valuationAvailable, true);
+    assert.deepEqual(after.rows, [{ ...before.rows[0], stockValue: String(3 * variant.cost) }]);
+
+    const unrelated = new DrizzleQueryError("select missing", [], Object.assign(new Error("column b.reorder_level does not exist"), { code: "42703" }));
+    let attempts = 0;
+    await assert.rejects(readStockRows(async () => {
+      attempts++;
+      throw unrelated;
+    }, identity, filters, true), (error) => error === unrelated);
+    assert.equal(attempts, 1);
+  } finally {
+    await client.close();
+  }
 });

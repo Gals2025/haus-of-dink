@@ -17,10 +17,13 @@ export function applyStockQuery(identity: AuthSession, change: StockChange) {
       ${change.type}::inventory_movement_type, ${change.quantity}::integer, ${change.reason}, ${change.reference},
       ${change.reservationId}::uuid, actor.id) as id from actor`;
 }
-export function stockQuery(identity: AuthSession, filters: StockFilters, groupProducts = false) {
+export function stockQuery(identity: AuthSession, filters: StockFilters, groupProducts = false, includeValuation = true) {
   const search = `%${filters.search.replace(/[\\%_]/g, "\\$&")}%`;
+  const stockValue = includeValuation
+    ? sql`case when coalesce(b.on_hand, 0) = 0 then '0' else b.stock_value::text end`
+    : sql`null::text`;
   return sql`with matching as (select p.id as "productId", v.id as "variantId", v.sku, p.name, v.inventory_mode as "inventoryMode", v.sales_enabled as "salesEnabled",
-    case when coalesce(b.on_hand,0)=0 then '0' else b.stock_value::text end as "stockValue",
+    ${stockValue} as "stockValue",
     coalesce(b.on_hand, 0)::int as "onHand", coalesce(b.reserved, 0)::int as reserved,
     (coalesce(b.on_hand, 0) - coalesce(b.reserved, 0))::int as available,
     coalesce(b.reorder_level, 5)::int as "reorderLevel"
