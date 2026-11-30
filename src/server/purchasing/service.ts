@@ -5,7 +5,7 @@ import { getPermissionSession,type AuthSession } from "../auth/authorize";
 import { catalogActor } from "../catalog/queries";
 import { managementLock } from "../admin/queries";
 import { getDb } from "../db";
-import { purchasingInput,type PurchasingInput,type PurchasingResult,type PurchasingOptions } from "./contracts";
+import { purchasingInput,type PurchasingInput,type PurchasingResult,type PurchasingOptions,type ReceivingBranch } from "./contracts";
 export function purchasingQuery(identity:AuthSession,requestId:string,input:PurchasingInput) {
  return sql`with actor as materialized (${catalogActor(identity,"inventory:write",true)}) select purchasing_execute(actor.id,${requestId}::uuid,${JSON.stringify(input)}::jsonb) as id from actor`;
 }
@@ -30,22 +30,52 @@ export function purchasingOptionsQuery(identity:AuthSession) {
  'locations',coalesce((select jsonb_agg(l order by l.name) from inventory_locations l),'[]'),
  'variants',coalesce((select jsonb_agg(x order by x.name,x.sku) from (select v.product_id as "productId",v.id,p.name,v.sku,v.inventory_mode as "inventoryMode" from product_variants v join products p on p.id=v.product_id where v.status='active' and p.status<>'archived' and v.currency='PHP') x),'[]'),
  'costs',coalesce((select jsonb_agg(x) from (select si.supplier_id as "supplierId",si.variant_id as "variantId",si.purchase_code as "purchaseCode",
- si.default_cost as "defaultCost",coalesce((select rl.unit_cost from stock_receipt_lines rl join stock_receipts r on r.id=rl.receipt_id where r.supplier_id=si.supplier_id and rl.variant_id=si.variant_id order by r.created_at desc,r.id desc limit 1),si.default_cost) as "unitCost" from supplier_items si) x),'[]')) as data where exists(select 1 from actor)`;
+ si.default_cost as "defaultCost" from supplier_items si) x),'[]')) as data where exists(select 1 from actor)`;
 }
 export async function purchasingOptions():Promise<PurchasingOptions> {
  const identity=await getPermissionSession("inventory:write");if(!identity)throw Error("Access denied");
  const r=await getDb().execute<{data:PurchasingOptions}>(purchasingOptionsQuery(identity));
  const data=r.rows[0]?.data;if(!data)throw Error("Access denied");return data;
 }
-export async function purchasingHistory() {
- const identity=await getPermissionSession("inventory:read");if(!identity)throw Error("Access denied");
- return (await getDb().execute<{id:string;supplier:string;location:string;deliveryDate:string;reference:string;total:string;lines:{name:string;sku:string;quantity:number;unitCost:number;counted:number}[]}>(sql`
- with actor as materialized (${catalogActor(identity,"inventory:read")})
- select r.id,s.name as supplier,loc.name as location,r.delivery_date::text as "deliveryDate",r.reference,
- sum(l.unit_cost::bigint*l.quantity)::text as total,jsonb_agg(jsonb_build_object('name',p.name,'sku',v.sku,'quantity',l.quantity,'unitCost',l.unit_cost,'counted',l.counted) order by p.name) as lines
- from stock_receipts r join suppliers s on s.id=r.supplier_id join inventory_locations loc on loc.id=r.location_id
- join stock_receipt_lines l on l.receipt_id=r.id join product_variants v on v.id=l.variant_id join products p on p.id=v.product_id
- where exists(select 1 from actor) group by r.id,s.name,loc.name order by r.created_at desc,r.id desc limit 100`)).rows;
+export function receivingBranchQuery(identity: AuthSession, locationId: string) {
+ return sql`
+  with actor as materialized (${catalogActor(identity, "inventory:write")}),
+  selected_location as (
+    select id from inventory_locations where id = ${locationId}::uuid and exists(select 1 from actor)
+  ),
+  branch_receipts as (
+    select r.id, r.supplier_id, r.delivery_date, r.reference, r.created_at
+    from stock_receipts r join selected_location loc on loc.id = r.location_id
+  ),
+  latest_costs as (
+    select distinct on (r.supplier_id, l.variant_id)
+      r.supplier_id as "supplierId", l.variant_id as "variantId", l.unit_cost as "unitCost"
+    from branch_receipts r join stock_receipt_lines l on l.receipt_id = r.id
+    order by r.supplier_id, l.variant_id, r.created_at desc, r.id desc
+  ),
+  batches as (
+    select r.id, s.name as supplier, r.delivery_date::text as "deliveryDate", r.reference, r.created_at,
+      sum(l.unit_cost::bigint * l.quantity)::text as total,
+      jsonb_agg(jsonb_build_object('name',p.name,'sku',v.sku,'quantity',l.quantity,'unitCost',l.unit_cost,'counted',l.counted)
+        order by p.name, v.sku) as lines
+    from (select * from branch_receipts order by created_at desc, id desc limit 100) r
+    join suppliers s on s.id = r.supplier_id join stock_receipt_lines l on l.receipt_id = r.id
+    join product_variants v on v.id = l.variant_id join products p on p.id = v.product_id
+    group by r.id, s.name, r.delivery_date, r.reference, r.created_at
+  )
+  select jsonb_build_object(
+    'locationId', loc.id,
+    'latestCosts', coalesce((select jsonb_agg(c) from latest_costs c), '[]'),
+    'batches', coalesce((select jsonb_agg(to_jsonb(b) - 'created_at' order by b.created_at desc, b.id desc) from batches b), '[]')
+  ) as data from selected_location loc`;
+}
+
+export async function receivingBranch(locationId: string): Promise<ReceivingBranch | null> {
+ if (!z.uuid().safeParse(locationId).success) return null;
+ const identity = await getPermissionSession("inventory:write");
+ if (!identity) return null;
+ const result = await getDb().execute<{ data: ReceivingBranch }>(receivingBranchQuery(identity, locationId));
+ return result.rows[0]?.data ?? null;
 }
 
 export async function productsNeedingSetup(search:string) {

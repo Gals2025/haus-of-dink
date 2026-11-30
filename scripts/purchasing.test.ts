@@ -3,10 +3,10 @@ import { test } from "node:test";
 import { sql,eq } from "drizzle-orm";
 import { catalogFixture } from "./catalog-fixture";
 import { createCommerce } from "../src/server/commerce/service";
-import { createPurchasing,purchasingOptionsQuery,purchasingQuery } from "../src/server/purchasing/service";
+import { createPurchasing,purchasingOptionsQuery,purchasingQuery,receivingBranchQuery } from "../src/server/purchasing/service";
 import { stockQuery } from "../src/server/inventory/queries";
 import { stockFilters } from "../src/server/inventory/contracts";
-import { phpCents,purchasingInput } from "../src/server/purchasing/contracts";
+import { phpCents,purchasingInput,receivingUnitCost,type PurchasingOptions,type ReceivingBranch } from "../src/server/purchasing/contracts";
 import { managementLock } from "../src/server/admin/queries";
 import { mainLocationId } from "../src/server/inventory/contracts";
 
@@ -84,9 +84,9 @@ test("supplier receipts, atomic product setup, weighted average and saved sale c
   const unchanged=(await f.db.select().from(f.schema.productVariants).where(eq(f.schema.productVariants.id,variant.id)))[0]!;assert.equal(unchanged.price,9999);
   await assert.rejects(f.db.execute(sql`update stock_receipts set reference='changed'`));
   await assert.rejects(f.db.execute(sql`delete from stock_receipt_lines`));
-  const optionRow=(await f.db.execute<{data:{costs:{supplierId:string;variantId:string;unitCost:number;defaultCost:number}[]}}>(purchasingOptionsQuery(identity))).rows[0]!;
+  const optionRow=(await f.db.execute<{data:PurchasingOptions}>(purchasingOptionsQuery(identity))).rows[0]!;
   const supplierCost=optionRow.data.costs.find(c=>c.supplierId===supplier&&c.variantId===variant.id)!;
-  assert.equal(supplierCost.unitCost,200);assert.equal(supplierCost.defaultCost,100);
+  assert.equal(supplierCost.defaultCost,100);
   // Product pagination must not split a product with many physical variants.
   await f.db.insert(f.schema.productVariants).values(Array.from({length:30},(_,i)=>({productId:product,sku:`PHYSICAL-${i}`,price:9999,inventoryMode:"counted"})));
   const grouped=(await f.db.execute(stockQuery(identity,stockFilters.parse({search:"Receiving test"}),true))).rows;
@@ -97,4 +97,73 @@ test("supplier receipts, atomic product setup, weighted average and saved sale c
   await f.signIn("staff");assert.equal((await service(crypto.randomUUID(),{action:"supplier.create",name:"Denied"})).ok,false);
  }finally{await f.client.close();}
 });
+
+test("receipt batches and suggested costs stay scoped to their branch and supplier", async () => {
+ const f = await catalogFixture();
+ try {
+  const identity = await f.signIn();
+  const service = createPurchasing({
+   authorize: f.storage.authorize,
+   write: async query => (await f.db.execute<{ id: string }>(query)).rows[0]?.id,
+  });
+  const save = async (input: unknown, id = crypto.randomUUID()) => {
+   const result = await service(id, input);
+   assert.ok(result.ok, JSON.stringify(result));
+   return result.id;
+  };
+  const [west] = await f.db.insert(f.schema.inventoryLocations).values({ name: "West branch" }).returning();
+  assert.ok(west);
+  const supplierA = await save({ action: "supplier.create", name: "Supplier A" });
+  const supplierB = await save({ action: "supplier.create", name: "Supplier B" });
+  const [variant] = await f.db.select().from(f.schema.productVariants).limit(1);
+  assert.ok(variant);
+  await save({ action: "supplier.item", supplierId: supplierA, variantId: variant.id, defaultCost: 90 });
+  await save({ action: "supplier.item", supplierId: supplierB, variantId: variant.id, defaultCost: 95 });
+  const [optionRow] = (await f.db.execute<{ data: PurchasingOptions }>(purchasingOptionsQuery(identity))).rows;
+  assert.ok(optionRow);
+  const options = optionRow.data;
+  const receive = (locationId: string, supplierId: string, quantity: number, unitCost: number, reference: string) => ({
+   action: "receipt.post", locationId, supplierId, deliveryDate: "2026-11-13", reference,
+   lines: [{ variantId: variant.id, quantity, unitCost }],
+  });
+  const branch = async (locationId: string) => {
+   const [row] = (await f.db.execute<{ data: ReceivingBranch }>(receivingBranchQuery(identity, locationId))).rows;
+   assert.ok(row);
+   return row.data;
+  };
+  const first = receive(mainLocationId, supplierA, 2, 100, "First delivery");
+  const firstId = await save(first);
+  assert.equal(await save(first, firstId), firstId);
+  assert.equal((await service(firstId, { ...first, locationId: west.id })).ok, false);
+  const emptyWest = await branch(west.id);
+  assert.deepEqual(emptyWest.batches, []);
+  assert.equal(receivingUnitCost(emptyWest, options.costs, supplierA, variant.id), 90);
+  assert.equal(receivingUnitCost(emptyWest, options.costs, supplierA, crypto.randomUUID()), null);
+  assert.equal(receivingUnitCost(null, options.costs, supplierA, variant.id), null);
+
+  const secondId = await save(receive(mainLocationId, supplierA, 1, 175, "Second delivery"));
+  const freeId = await save(receive(mainLocationId, supplierB, 1, 0, "Free sample"));
+  const westId = await save(receive(west.id, supplierA, 3, 250, "West delivery"));
+  const [mainBranch, westBranch] = await Promise.all([branch(mainLocationId), branch(west.id)]);
+  assert.equal(receivingUnitCost(mainBranch, options.costs, supplierA, variant.id), 175);
+  assert.equal(receivingUnitCost(mainBranch, options.costs, supplierB, variant.id), 0);
+  assert.equal(receivingUnitCost(westBranch, options.costs, supplierA, variant.id), 250);
+  assert.equal(receivingUnitCost(westBranch, options.costs, supplierB, variant.id), 95);
+  assert.deepEqual(mainBranch.batches.map(batch => [batch.id, batch.total, batch.lines[0]?.unitCost]), [
+   [freeId, "0", 0], [secondId, "175", 175], [firstId, "200", 100],
+  ]);
+  assert.deepEqual(westBranch.batches.map(batch => [batch.id, batch.reference, batch.total]), [[westId, "West delivery", "750"]]);
+
+  const balances = await f.db.select().from(f.schema.inventoryBalances).where(eq(f.schema.inventoryBalances.variantId, variant.id));
+  assert.deepEqual(balances.map(balance => [balance.locationId, balance.onHand, balance.stockValue]).sort(), [
+   [mainLocationId, 4, 375], [west.id, 3, 750],
+  ].sort());
+  assert.equal((await f.db.execute(receivingBranchQuery(identity, crypto.randomUUID()))).rows.length, 0);
+  await f.db.update(f.schema.user).set({ role: "staff" }).where(eq(f.schema.user.id, identity.user.id));
+  assert.equal((await f.db.execute(receivingBranchQuery(identity, mainLocationId))).rows.length, 0);
+ } finally {
+  await f.client.close();
+ }
+});
+
 test("PHP costs are exact and do not accept fractional centavos",()=>{assert.equal(phpCents("165.90"),16590);assert.equal(phpCents("0"),0);assert.equal(phpCents("1.001"),null);assert.equal(phpCents("-1"),null);});
